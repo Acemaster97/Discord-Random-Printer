@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#140a1f">
+<title>Chaos Printer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;800&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#140a1f;--panel:#21122f;--line:#3a2450;--ink:#f3ecf9;--dim:#b7a6c9;--red:#e2453c;--gold:#f2c14e}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;min-height:100vh}
+main{max-width:560px;margin:0 auto;padding:20px 16px 48px}
+h1{font:800 30px/1.05 Cinzel,serif;margin:4px 0 2px;letter-spacing:.5px}
+.sub{color:var(--dim);margin:0 0 18px;font-size:14px}
+button{font:inherit;color:inherit;cursor:pointer;border-radius:12px;border:1px solid var(--line);background:var(--panel);min-height:44px;padding:10px 14px}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+button:disabled{opacity:.5;cursor:default}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<h1>Chaos Printer</h1>
+<p class="sub">At the beginning of your end step, choose a random nonland Magic card name.</p>
+
+<style>
+.status{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin-bottom:16px}
+.dot{width:12px;height:12px;border-radius:50%;background:#6b5a7c;flex:none}
+.dot.on{background:#3ad07a;box-shadow:0 0 10px #3ad07a}
+.status span{flex:1;font-size:14px}
+.status button{min-height:40px;padding:6px 12px;font-size:14px}
+#roll{display:block;width:100%;aspect-ratio:1/0.62;border:0;border-radius:24px;font:800 34px/1.1 Cinzel,serif;color:#fff;
+ background:radial-gradient(circle at 30% 25%,#ff6b5e,var(--red) 45%,#5b1029 100%);box-shadow:0 10px 40px #e2453c55,inset 0 -6px 0 #0004;transition:transform .1s}
+#roll:active{transform:scale(.98)}
+#roll small{display:block;font:600 15px Inter,sans-serif;opacity:.85;margin-top:8px}
+#msg{min-height:24px;text-align:center;margin:14px 0 6px;color:var(--dim);font-size:15px}
+#msg.err{color:#ff8f86}
+.bar{height:6px;background:var(--line);border-radius:6px;overflow:hidden;margin:0 0 14px;visibility:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--gold);transition:width .15s}
+.row{display:flex;gap:10px}
+.row button{flex:1}
+</style>
+<div class="status"><div class="dot" id="dot"></div><span id="pstat">Printer not connected</span><button id="connect">Connect</button></div>
+<button id="roll">Chaos!<small>Roll &amp; print a card</small></button>
+<div id="msg" role="status"></div>
+<div class="bar" id="bar"><i></i></div>
+<div class="row"><button id="reprint" disabled>Reprint last card</button><button id="newgame">New game</button></div>
+
+<style>
+h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
+#hist{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+#hist li{display:flex;gap:12px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px}
+#hist img{width:46px;height:64px;object-fit:cover;border-radius:4px;flex:none;background:#000}
+#hist b{display:block;font-weight:600}
+#hist a{color:var(--ink);text-decoration:none}
+#hist .meta{color:var(--dim);font-size:13px}
+#hist .n{color:var(--gold);font-weight:600;width:26px;text-align:center;flex:none}
+.empty{color:var(--dim);font-size:14px}
+</style>
+<h2>This game's chaos</h2>
+<ul id="hist"></ul>
+<p class="empty" id="empty">Nothing rolled yet this game.</p>
+
+<style>
+details{margin-top:28px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:4px 14px}
+summary{cursor:pointer;padding:10px 0;font-weight:600}
+.set{display:grid;gap:14px;padding:6px 0 14px}
+.set label{display:grid;gap:6px;font-size:14px;color:var(--dim)}
+.seg{display:flex;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.seg button{flex:1;border:0;border-radius:0;background:transparent;font-size:14px}
+.seg button[aria-pressed=true]{background:var(--gold);color:#1a1022;font-weight:600}
+select,input[type=number]{font:16px Inter,sans-serif;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:10px;min-height:44px;padding:8px 10px}
+input[type=range]{width:100%;accent-color:var(--gold)}
+.chk{display:flex!important;grid-template-columns:none;align-items:center;gap:10px;color:var(--ink)!important}
+.chk input{width:22px;height:22px;accent-color:var(--gold)}
+.hint{font-size:13px;color:var(--dim);margin:0}
+</style>
+<details>
+<summary>Settings</summary>
+<div class="set">
+ <label>Card size
+  <div class="seg" id="size"><button data-v="real">Real card (63×88mm)</button><button data-v="full">Full width (72mm)</button></div>
+ </label>
+ <label>Paper width
+  <div class="seg" id="paper"><button data-v="576">80mm</button><button data-v="384">58mm</button></div>
+ </label>
+ <label>Lightness <span id="lightv"></span><input type="range" id="light" min="-60" max="60" step="5"></label>
+ <label>Contrast <span id="contv"></span><input type="range" id="cont" min="0.6" max="1.6" step="0.05"></label>
+ <label>Shading style
+  <select id="dither"><option value="fs">Smooth (Floyd–Steinberg)</option><option value="atk">Crisp (Atkinson)</option><option value="thr">Black &amp; white only</option></select>
+ </label>
+ <label>Extra paper after printing, for tearing (mm)<input type="number" id="feed" min="0" max="60" step="1" inputmode="numeric"></label>
+ <label>Connection type
+  <select id="conn"><option value="serial">Classic Bluetooth (most receipt printers)</option><option value="ble">Bluetooth Low Energy</option></select>
+ </label>
+ <label class="chk"><input type="checkbox" id="test"> Test mode: show the print on screen instead of printing</label>
+ <p class="hint">Before connecting, pair the printer in your phone's Bluetooth settings (the PIN is usually 0000 or 1234).</p>
+</div>
+</details>
+
+<style>
+#modal{position:fixed;inset:0;background:#000c;display:none;align-items:center;justify-content:center;padding:16px;z-index:9}
+#modal.open{display:flex}
+#modal .box{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;max-width:420px;width:100%;max-height:92vh;overflow:auto}
+#modal canvas{width:100%;height:auto;background:#fff;border-radius:4px;display:block;margin-bottom:12px;image-rendering:pixelated}
+#modal p{margin:0 0 14px}
+</style>
+<div id="modal" role="dialog" aria-modal="true"><div class="box" id="mbox"></div></div>
+
+<script>
+{
+const QUERY = '-t:land game:paper unique:cards include:extras -is:playtest -st:token -st:memorabilia -st:minigame -layout:token -layout:planar -layout:scheme -layout:vanguard -t:conspiracy -t:stickers -t:attraction';
+const SPP = '00001101-0000-1000-8000-00805f9b34fb';
+const BLE_SERVICES = ['000018f0-0000-1000-8000-00805f9b34fb','e7810a71-73ae-499d-8c15-faa9aef0c3f2','49535343-fe7d-4ae5-8fa9-9fafd205e455','0000ff00-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','0000fee7-0000-1000-8000-00805f9b34fb','0000ae30-0000-1000-8000-00805f9b34fb'];
+const DOTS_PER_MM = 8; // 203 dpi
+
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d){ try{ const v = localStorage.getItem('chaos.'+k); return v == null ? d : JSON.parse(v); }catch{ return d; } },
+  set(k, v){ try{ localStorage.setItem('chaos.'+k, JSON.stringify(v)); }catch{} }
+};
+
+const S = Object.assign({size:'real', paper:576, light:15, cont:1.1, dither:'fs', feed:18, conn:'serial', test:false}, store.get('settings', {}));
+let history = store.get('history', []);
+let printer = null;   // {type, write(bytes), close()}
+let lastBytes = null;
+let busy = false;
+
+/* ---------- UI helpers ---------- */
+const say = (t, err) => { $('msg').textContent = t; $('msg').classList.toggle('err', !!err); };
+const progress = p => { const b = $('bar'); b.style.visibility = p == null ? 'hidden' : 'visible'; b.firstElementChild.style.width = ((p||0)*100)+'%'; };
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function setPrinterUI(){
+  $('dot').classList.toggle('on', !!printer);
+  $('pstat').textContent = printer ? 'Printer connected' : (S.test ? 'Test mode (no printer needed)' : 'Printer not connected');
+  $('connect').textContent = printer ? 'Disconnect' : 'Connect';
+}
+
+function modal(html){ $('mbox').innerHTML = html; $('modal').classList.add('open'); }
+function closeModal(){ $('modal').classList.remove('open'); $('mbox').innerHTML = ''; }
+$('modal').addEventListener('click', e => { if (e.target.id === 'modal' || e.target.dataset.close != null) closeModal(); });
+
+/* ---------- settings ---------- */
+function saveSettings(){ store.set('settings', S); }
+function bindSeg(id, key, num){
+  const el = $(id);
+  const paint = () => el.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v == S[key])));
+  el.addEventListener('click', e => { const b = e.target.closest('button'); if(!b) return; S[key] = num ? +b.dataset.v : b.dataset.v; paint(); saveSettings(); });
+  paint();
+}
+bindSeg('size','size'); bindSeg('paper','paper',true);
+const sync = () => { $('lightv').textContent = (S.light>0?'+':'')+S.light; $('contv').textContent = S.cont.toFixed(2)+'×'; };
+for (const [id,key,num] of [['light','light',1],['cont','cont',1],['dither','dither'],['feed','feed',1],['conn','conn']]){
+  const el = $(id); el.value = S[key];
+  el.addEventListener('input', () => { S[key] = num ? +el.value : el.value; sync(); saveSettings(); });
+}
+$('test').checked = S.test;
+$('test').addEventListener('change', () => { S.test = $('test').checked; saveSettings(); setPrinterUI(); });
+sync();
+
+/* ---------- history ---------- */
+function renderHistory(){
+  $('empty').style.display = history.length ? 'none' : '';
+  $('hist').innerHTML = history.map((c,i) => `<li><span class="n">${history.length - i}</span>${c.thumb?`<img src="${esc(c.thumb)}" alt="" loading="lazy">`:''}<div><a href="${esc(c.uri)}" target="_blank" rel="noopener"><b>${esc(c.name)}</b></a><div class="meta">${esc(c.type)}${c.cost?' · '+esc(c.cost):''}</div></div></li>`).join('');
+  $('reprint').disabled = !history.length;
+}
+renderHistory();
+
+$('newgame').addEventListener('click', () => {
+  if (!history.length) return;
+  modal(`<p>Start a new game? This clears the list of ${history.length} rolled card${history.length>1?'s':''}.</p><div class="row"><button data-close>Cancel</button><button id="yesnew" style="background:var(--red);border-color:var(--red)">Clear</button></div>`);
+  $('yesnew').onclick = () => { history = []; store.set('history', history); lastBytes = null; renderHistory(); closeModal(); say('New game started.'); };
+});
+
+/* ---------- printer connections ---------- */
+async function connectSerial(port){
+  if (!port){
+    port = await navigator.serial.requestPort({ filters:[{bluetoothServiceClassId:SPP}], allowedBluetoothServiceClassIds:[SPP] });
+  }
+  if (!port.readable && !port.writable) await port.open({ baudRate: 9600 });
+  return {
+    type:'serial',
+    async write(bytes, onp){
+      const w = port.writable.getWriter();
+      try{
+        const N = 512;
+        for (let i = 0; i < bytes.length; i += N){
+          await w.write(bytes.subarray(i, i+N));
+          onp && onp(Math.min(1,(i+N)/bytes.length));
+          await sleep(4);
+        }
+      } finally { w.releaseLock(); }
+    },
+    async close(){ try{ await port.close(); }catch{} }
+  };
+}
+
+async function connectBLE(){
+  const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices:true, optionalServices: BLE_SERVICES });
+  const gatt = await dev.gatt.connect();
+  let ch = null;
+  for (const svc of await gatt.getPrimaryServices()){
+    for (const c of await svc.getCharacteristics()){
+      if (c.properties.write || c.properties.writeWithoutResponse){ ch = c; break; }
+    }
+    if (ch) break;
+  }
+  if (!ch) throw new Error('No writable channel found on that printer.');
+  dev.addEventListener('gattserverdisconnected', () => { printer = null; setPrinterUI(); });
+  return {
+    type:'ble',
+    async write(bytes, onp){
+      const N = 180;
+      for (let i = 0; i < bytes.length; i += N){
+        const part = bytes.slice(i, i+N);
+        if (ch.properties.writeWithoutResponse && ch.writeValueWithoutResponse){ await ch.writeValueWithoutResponse(part); await sleep(8); }
+        else await ch.writeValue(part);
+        onp && onp(Math.min(1,(i+N)/bytes.length));
+      }
+    },
+    async close(){ try{ dev.gatt.disconnect(); }catch{} }
+  };
+}
+
+async function connect(){
+  if (S.conn === 'serial'){
+    if (!('serial' in navigator)) throw new Error('This browser can\'t reach classic Bluetooth printers. Use Chrome on Android (version 137 or newer), or switch Connection type in Settings.');
+    printer = await connectSerial();
+  } else {
+    if (!('bluetooth' in navigator)) throw new Error('This browser doesn\'t support Bluetooth. Use Chrome on Android.');
+    printer = await connectBLE();
+  }
+  setPrinterUI();
+}
+
+async function tryReconnect(){
+  if (printer || S.conn !== 'serial' || !('serial' in navigator)) return;
+  try{
+    const ports = await navigator.serial.getPorts();
+    if (ports.length){ printer = await connectSerial(ports[0]); setPrinterUI(); }
+  }catch{ printer = null; }
+}
+
+$('connect').addEventListener('click', async () => {
+  if (printer){ await printer.close(); printer = null; setPrinterUI(); say('Disconnected.'); return; }
+  try{ say('Choose your printer…'); await connect(); say('Printer connected. Ready for chaos.'); }
+  catch(e){ if (e.name === 'NotFoundError') say('No printer chosen.'); else say(e.message || String(e), true); }
+});
+
+/* ---------- Scryfall ---------- */
+async function randomCard(){
+  const r = await fetch('https://api.scryfall.com/cards/random?q=' + encodeURIComponent(QUERY), { headers:{Accept:'application/json'} });
+  if (!r.ok) throw new Error('Scryfall didn\'t answer (' + r.status + '). Try again in a moment.');
+  return r.json();
+}
+
+function facesOf(card){
+  if (card.card_faces && card.card_faces[0].image_uris){
+    return card.card_faces.slice(0,2).map(f => f.image_uris.large || f.image_uris.normal);
+  }
+  return [card.image_uris.large || card.image_uris.normal];
+}
+
+function summarize(card){
+  const f = card.card_faces && card.card_faces[0];
+  return {
+    id: card.id,
+    name: card.name,
+    type: card.type_line || (f && f.type_line) || '',
+    cost: card.mana_cost || (f && f.mana_cost) || '',
+    uri: (card.scryfall_uri || '').split('?')[0],
+    thumb: (card.image_uris && card.image_uris.small) || (f && f.image_uris && f.image_uris.small) || '',
+    faces: facesOf(card),
+    t: Date.now()
+  };
+}
+
+function loadImage(url){
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => res(img);
+    img.onerror = () => rej(new Error('Couldn\'t load the card image.'));
+    img.src = url;
+  });
+}
+
+/* ---------- image -> printer bytes ---------- */
+function compose(images){
+  const W = S.paper;
+  const cw = S.size === 'real' ? Math.min(W, 63*DOTS_PER_MM) : W;
+  const ch = Math.round(cw * 88/63);
+  const c = document.createElement('canvas');
+  c.width = W; c.height = ch * images.length;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0,0,c.width,c.height);
+  const ox = Math.round((W - cw)/2);
+  x.drawImage(images[0], ox, 0, cw, ch);
+  if (images[1]){
+    // back face upside down, touching the front, so the strip folds into a two-sided card
+    x.save(); x.translate(ox + cw, ch*2); x.rotate(Math.PI);
+    x.drawImage(images[1], 0, 0, cw, ch);
+    x.restore();
+  }
+  return c;
+}
+
+function dither(canvas){
+  const W = canvas.width, H = canvas.height;
+  const px = canvas.getContext('2d').getImageData(0,0,W,H).data;
+  const g = new Float32Array(W*H);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4){
+    let v = 0.299*px[j] + 0.587*px[j+1] + 0.114*px[j+2];
+    v = (v - 128)*S.cont + 128 + S.light;
+    g[i] = v < 0 ? 0 : v > 255 ? 255 : v;
+  }
+  const out = new Uint8Array(W*H); // 1 = black
+  for (let y = 0; y < H; y++){
+    for (let x = 0; x < W; x++){
+      const i = y*W + x, old = g[i], nv = old < 128 ? 0 : 255;
+      out[i] = nv === 0 ? 1 : 0;
+      if (S.dither === 'thr') continue;
+      const e = old - nv;
+      if (S.dither === 'fs'){
+        if (x+1 < W) g[i+1] += e*7/16;
+        if (y+1 < H){
+          if (x > 0) g[i+W-1] += e*3/16;
+          g[i+W] += e*5/16;
+          if (x+1 < W) g[i+W+1] += e/16;
+        }
+      } else {
+        const d = e/8;
+        if (x+1 < W) g[i+1] += d;
+        if (x+2 < W) g[i+2] += d;
+        if (y+1 < H){ if (x > 0) g[i+W-1] += d; g[i+W] += d; if (x+1 < W) g[i+W+1] += d; }
+        if (y+2 < H) g[i+2*W] += d;
+      }
+    }
+  }
+  return {W, H, bits: out};
+}
+
+function escpos({W, H, bits}){
+  const wb = W >> 3, BAND = 128;
+  const parts = [Uint8Array.of(0x1B,0x40)]; // initialize
+  for (let y0 = 0; y0 < H; y0 += BAND){
+    const h = Math.min(BAND, H - y0);
+    const band = new Uint8Array(8 + wb*h);
+    band.set([0x1D,0x76,0x30,0x00, wb & 255, wb >> 8, h & 255, h >> 8]);
+    let k = 8;
+    for (let y = y0; y < y0 + h; y++){
+      for (let b = 0; b < wb; b++){
+        let byte = 0;
+        for (let bit = 0; bit < 8; bit++) if (bits[y*W + b*8 + bit]) byte |= 0x80 >> bit;
+        band[k++] = byte;
+      }
+    }
+    parts.push(band);
+  }
+  let dots = Math.round(S.feed * DOTS_PER_MM);
+  while (dots > 0){ const n = Math.min(255, dots); parts.push(Uint8Array.of(0x1B,0x4A,n)); dots -= n; }
+  const len = parts.reduce((a,p) => a + p.length, 0);
+  const all = new Uint8Array(len); let o = 0;
+  for (const p of parts){ all.set(p, o); o += p.length; }
+  return all;
+}
+
+function previewCanvas({W, H, bits}){
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d'), im = x.createImageData(W, H);
+  for (let i = 0; i < bits.length; i++){ const v = bits[i] ? 0 : 255; im.data.set([v,v,v,255], i*4); }
+  x.putImageData(im, 0, 0);
+  return c;
+}
+
+async function build(faces){
+  const imgs = await Promise.all(faces.map(loadImage));
+  let canvas;
+  try{ canvas = dither(compose(imgs)); }
+  catch(e){ throw new Error('The card image was blocked from being processed. ' + (e.message||'')); }
+  return { pix: canvas, bytes: escpos(canvas) };
+}
+
+async function output(job, label){
+  if (S.test){
+    modal(`<p><b>Test print</b> — ${esc(label)}</p><div id="pv"></div><button data-close style="width:100%">Close</button>`);
+    $('pv').appendChild(previewCanvas(job.pix));
+    return;
+  }
+  progress(0);
+  await printer.write(job.bytes, progress);
+}
+
+async function ensurePrinter(){
+  if (S.test || printer) return true;
+  await tryReconnect();
+  if (printer) return true;
+  say('Connect your printer first (button at the top), or turn on Test mode in Settings.', true);
+  return false;
+}
+
+/* ---------- main actions ---------- */
+$('roll').addEventListener('click', async () => {
+  if (busy) return;
+  busy = true; $('roll').disabled = true;
+  try{
+    if (!(await ensurePrinter())) return;
+    say('Consulting the chaos…');
+    const card = await randomCard();
+    const info = summarize(card);
+    say('Printing…');
+    const job = await build(info.faces);
+    await output(job, info.name);
+    lastBytes = job;
+    history.unshift(info); history = history.slice(0, 200);
+    store.set('history', history); renderHistory();
+    say(info.faces.length > 1 ? 'Printed! Double-faced: fold where the two faces meet.' : 'Printed!');
+  }catch(e){
+    if (printer && /network|closed|lost|disconnect/i.test(e.message||'')){ printer = null; setPrinterUI(); }
+    say(e.message || String(e), true);
+  }finally{
+    busy = false; $('roll').disabled = false; progress(null);
+  }
+});
+
+$('reprint').addEventListener('click', async () => {
+  if (busy || !history.length) return;
+  busy = true; $('reprint').disabled = true;
+  try{
+    if (!(await ensurePrinter())) return;
+    const last = history[0];
+    say('Reprinting ' + last.name + '…');
+    const job = await build(last.faces); // rebuilt so current size/shading settings apply
+    await output(job, last.name);
+    say('Reprinted ' + last.name + '.');
+  }catch(e){
+    say(e.message || String(e), true);
+  }finally{
+    busy = false; $('reprint').disabled = !history.length; progress(null);
+  }
+});
+
+setPrinterUI();
+tryReconnect();
+
+// exposed for testing
+window.__chaos = { compose, dither, escpos, S };
+}
+</script>
+</body>
+</html>
