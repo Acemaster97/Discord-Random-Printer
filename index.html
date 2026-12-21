@@ -31,7 +31,7 @@ button:disabled{opacity:.5;cursor:default}
 .tabs button[aria-selected=true]{background:var(--red);color:#fff}
 [hidden]{display:none!important}
 </style>
-<div class="tabs" role="tablist"><button role="tab" id="tab-chaos" aria-selected="true">Chaos</button><button role="tab" id="tab-scan" aria-selected="false">Scan a card</button></div>
+<div class="tabs" role="tablist"><button role="tab" id="tab-chaos" aria-selected="true">Chaos</button><button role="tab" id="tab-scan" aria-selected="false">Scan</button><button role="tab" id="tab-bonus" aria-selected="false">Bonus</button></div>
 
 <style>
 .status{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin-bottom:16px}
@@ -141,6 +141,21 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
  </div>
  <button id="fstop" hidden>Stop printing</button>
 </section>
+
+<section id="sec-bonus" hidden>
+ <div class="row"><button id="brandom" class="hot">Random picture</button><button id="brefresh">Refresh list</button></div>
+ <div id="bmsg" role="status"></div>
+ <div id="pics"></div>
+ <p class="hint" style="margin-top:12px">Pictures come from the <b>pictures</b> folder in your GitHub repo. Add PNG, JPG, GIF or WEBP files there, then tap Refresh list.</p>
+</section>
+<style>
+#bmsg{min-height:22px;text-align:center;margin:12px 0 8px;color:var(--dim);font-size:15px}
+#bmsg.err{color:#ff8f86}
+#pics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+#pics button{padding:6px;min-height:0;display:flex;flex-direction:column;gap:6px;align-items:stretch;border-radius:12px}
+#pics img{width:100%;aspect-ratio:1;object-fit:contain;background:#fff;border-radius:7px}
+#pics span{font-size:12px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style>
 
 <style>
 details{margin-top:28px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:4px 14px}
@@ -681,16 +696,23 @@ $('hist').addEventListener('click', async e => {
 });
 
 /* ---------- tabs ---------- */
+const TAGLINES = {
+  chaos: 'At the beginning of your end step, choose a random nonland Magic card name.',
+  scan: 'Point your camera at a Magic card to print a copy.',
+  bonus: 'Just for fun: print a picture.'
+};
 function showTab(name){
-  const scan = name === 'scan';
-  $('tab-chaos').setAttribute('aria-selected', String(!scan));
-  $('tab-scan').setAttribute('aria-selected', String(scan));
-  $('sec-chaos').hidden = scan; $('sec-scan').hidden = !scan;
-  $('tagline').textContent = scan ? 'Point your camera at a Magic card to print a copy.' : 'At the beginning of your end step, choose a random nonland Magic card name.';
-  scan ? startScan() : stopScan();
+  for (const t of ['chaos','scan','bonus']){
+    $('tab-' + t).setAttribute('aria-selected', String(t === name));
+    $('sec-' + t).hidden = t !== name;
+  }
+  $('tagline').textContent = TAGLINES[name];
+  name === 'scan' ? startScan() : stopScan();
+  if (name === 'bonus' && !picsLoaded) loadPictures();
 }
 $('tab-chaos').addEventListener('click', () => showTab('chaos'));
 $('tab-scan').addEventListener('click', () => showTab('scan'));
+$('tab-bonus').addEventListener('click', () => showTab('bonus'));
 document.addEventListener('visibilitychange', () => { if (document.hidden) stopScan(); else if (!$('sec-scan').hidden && !scanFound) startScan(); });
 
 /* ---------- scanner: text helpers ---------- */
@@ -1156,6 +1178,77 @@ $('frescan').addEventListener('click', () => {
   scanFound = null; lastHit = null; tokenCards = []; $('found').hidden = true; $('tokens').hidden = true; $('guide').classList.remove('lock');
   startScan();
 });
+
+/* ---------- bonus: pictures ---------- */
+const PIC_EXT = /\.(png|jpe?g|gif|webp|bmp)$/i;
+let pictures = [], picsLoaded = false;
+const bmsg = (t, err) => { $('bmsg').textContent = t; $('bmsg').classList.toggle('err', !!err); };
+
+// GitHub Pages can't list a folder, so ask GitHub which files are in /pictures (falls back to pictures/list.json, then the last list seen)
+async function listPictures(){
+  const user = (location.hostname.match(/^([^.]+)\.github\.io$/i) || [])[1];
+  const repo = location.pathname.split('/').filter(Boolean)[0];
+  if (user && repo){
+    try{
+      const r = await fetch(`https://api.github.com/repos/${user}/${repo}/contents/pictures?t=${Date.now()}`, { headers:{Accept:'application/vnd.github+json'} });
+      if (r.ok){
+        const names = (await r.json()).filter(f => f.type === 'file' && PIC_EXT.test(f.name)).map(f => f.name);
+        store.set('pictures', names);
+        return names;
+      }
+      if (r.status === 404){ store.set('pictures', []); return []; }
+    }catch{}
+  }
+  try{
+    const r = await fetch('pictures/list.json', { cache:'no-store' });
+    if (r.ok){ const names = (await r.json()).filter(n => PIC_EXT.test(n)); store.set('pictures', names); return names; }
+  }catch{}
+  return store.get('pictures', null);
+}
+const picUrl = n => 'pictures/' + encodeURIComponent(n);
+const picLabel = n => n.replace(PIC_EXT, '').replace(/[-_]+/g, ' ');
+
+async function loadPictures(){
+  picsLoaded = true;
+  bmsg('Loading pictures…');
+  const names = await listPictures();
+  if (names == null){ bmsg('Couldn\'t get the picture list from GitHub. Try Refresh list in a minute.', true); return; }
+  pictures = names.sort((a, b) => a.localeCompare(b));
+  $('pics').innerHTML = pictures.map((n, i) => `<button data-pic="${i}"><img src="${esc(picUrl(n))}" alt="" loading="lazy"><span>${esc(picLabel(n))}</span></button>`).join('');
+  bmsg(pictures.length ? `${pictures.length} picture${pictures.length > 1 ? 's' : ''}. Tap one to print it.` : 'No pictures yet. Add some to the pictures folder in your repo.');
+  $('brandom').disabled = !pictures.length;
+}
+
+// pictures print across the full paper width, keeping their shape
+function composePicture(img){
+  const W = S.paper, H = Math.max(1, Math.round(img.naturalHeight * W / img.naturalWidth));
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, W, H);
+  x.drawImage(img, 0, 0, W, H);
+  return c;
+}
+async function printPicture(name){
+  if (busy) return;
+  busy = true;
+  const btns = [...document.querySelectorAll('#sec-bonus button')];
+  btns.forEach(b => b.disabled = true);
+  try{
+    if (!(await ensurePrinter())){ bmsg('Connect your printer first (button at the top), or turn on Test mode in Settings.', true); return; }
+    bmsg('Printing ' + picLabel(name) + '…');
+    const img = await loadImage(picUrl(name));
+    const pix = dither(composePicture(img));
+    await output({ pix, bytes: escpos(pix) }, picLabel(name));
+    bmsg(S.test ? 'Test print shown.' : 'Printed ' + picLabel(name) + '.');
+  }catch(e){
+    bmsg(e.message || String(e), true);
+  }finally{
+    busy = false; btns.forEach(b => b.disabled = false); $('brandom').disabled = !pictures.length; progress(null);
+  }
+}
+$('pics').addEventListener('click', e => { const b = e.target.closest('button[data-pic]'); if (b) printPicture(pictures[+b.dataset.pic]); });
+$('brandom').addEventListener('click', () => { if (pictures.length) printPicture(pictures[Math.floor(Math.random() * pictures.length)]); });
+$('brefresh').addEventListener('click', () => { if (!busy) loadPictures(); });
 
 setPrinterUI();
 tryReconnect();
