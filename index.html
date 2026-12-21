@@ -89,6 +89,19 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 #found b{display:block;font-size:18px}
 #found .meta{color:var(--dim);font-size:13px;margin-bottom:10px}
 #found .row button{font-size:15px}
+.hot{background:var(--red)!important;border-color:var(--red)!important;color:#fff}
+.qty{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:14px;color:var(--dim)}
+.qty button{width:44px;padding:0;font-size:22px;line-height:1}
+.qty output{min-width:28px;text-align:center;font-size:18px;font-weight:600;color:var(--ink)}
+#tokens h3{font:600 16px Inter,sans-serif;margin:16px 0 8px;color:var(--dim)}
+#tlist{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+#tlist li{display:flex;gap:10px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px}
+#tlist img{width:46px;height:64px;object-fit:cover;border-radius:4px;flex:none;background:#000}
+#tlist div{flex:1}
+#tlist b{display:block}
+#tlist .meta{color:var(--dim);font-size:13px}
+#tlist button{flex:none;font-size:14px}
+#fstop{width:100%;margin-top:12px}
 #smsg{min-height:24px;text-align:center;margin:12px 0 0;color:var(--dim);font-size:15px}
 #smsg.err{color:#ff8f86}
 </style>
@@ -108,9 +121,15 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
   <div style="flex:1">
    <b id="fname"></b>
    <div class="meta" id="fmeta"></div>
-   <div class="row"><button id="fprint" style="background:var(--red);border-color:var(--red);color:#fff">Print copy</button><button id="frescan">Scan another</button></div>
+   <div class="qty"><span>Copies</span><button id="qminus" aria-label="Fewer copies">−</button><output id="qty">1</output><button id="qplus" aria-label="More copies">+</button></div>
+   <div class="row"><button id="fprint" class="hot">Print card</button><button id="frescan">Scan another</button></div>
   </div>
  </div>
+ <div id="tokens" hidden>
+  <h3>Tokens this card makes</h3>
+  <ul id="tlist"></ul>
+ </div>
+ <button id="fstop" hidden>Stop printing</button>
 </section>
 
 <style>
@@ -142,6 +161,7 @@ input[type=range]{width:100%;accent-color:var(--gold)}
   <select id="dither"><option value="fs">Smooth (Floyd–Steinberg)</option><option value="atk">Crisp (Atkinson)</option><option value="thr">Black &amp; white only</option></select>
  </label>
  <label>Extra paper after printing, for tearing (mm)<input type="number" id="feed" min="0" max="60" step="1" inputmode="numeric"></label>
+ <label>Pause between copies, to tear each one off (seconds)<input type="number" id="pause" min="0" max="30" step="1" inputmode="numeric"></label>
  <label>Connection type
   <select id="conn"><option value="serial">Classic Bluetooth (most receipt printers)</option><option value="ble">Bluetooth Low Energy</option></select>
  </label>
@@ -172,7 +192,7 @@ const store = {
   set(k, v){ try{ localStorage.setItem('chaos.'+k, JSON.stringify(v)); }catch{} }
 };
 
-const S = Object.assign({size:'real', paper:576, light:15, cont:1.1, dither:'fs', feed:18, conn:'serial', test:false}, store.get('settings', {}));
+const S = Object.assign({size:'real', paper:576, light:15, cont:1.1, dither:'fs', feed:18, pause:3, conn:'serial', test:false}, store.get('settings', {}));
 let history = store.get('history', []);
 let printer = null;   // {type, write(bytes), close()}
 let lastBytes = null;
@@ -204,7 +224,7 @@ function bindSeg(id, key, num){
 }
 bindSeg('size','size'); bindSeg('paper','paper',true);
 const sync = () => { $('lightv').textContent = (S.light>0?'+':'')+S.light; $('contv').textContent = S.cont.toFixed(2)+'×'; };
-for (const [id,key,num] of [['light','light',1],['cont','cont',1],['dither','dither'],['feed','feed',1],['conn','conn']]){
+for (const [id,key,num] of [['light','light',1],['cont','cont',1],['dither','dither'],['feed','feed',1],['pause','pause',1],['conn','conn']]){
   const el = $(id); el.value = S[key];
   el.addEventListener('input', () => { S[key] = num ? +el.value : el.value; sync(); saveSettings(); });
 }
@@ -886,36 +906,92 @@ function showFound(card){
   $('fname').textContent = card.name;
   $('fmeta').textContent = card.type_line || '';
   $('found').hidden = false;
+  qty = 1; $('qty').textContent = qty;
   smsg('');
+  loadTokens(card);
 }
 
-$('frescan').addEventListener('click', () => {
-  scanFound = null; lastHit = null; footSeen = null; $('found').hidden = true; $('guide').classList.remove('lock');
-  startScan();
-});
+let qty = 1, stopFlag = false, tokenCards = [];
+$('qminus').addEventListener('click', () => { qty = Math.max(1, qty - 1); $('qty').textContent = qty; });
+$('qplus').addEventListener('click', () => { qty = Math.min(30, qty + 1); $('qty').textContent = qty; });
 
-$('fprint').addEventListener('click', async () => {
-  if (busy || !scanFound) return;
-  busy = true; $('fprint').disabled = true;
+// tokens and emblems Scryfall links to this card (some printings lack the links, so check other printings too)
+async function loadTokens(card){
+  tokenCards = [];
+  $('tokens').hidden = false;
+  $('tlist').innerHTML = '<li><div class="meta">Looking for tokens…</div></li>';
+  const tokenParts = c => (c.all_parts || []).filter(p => p.component === 'token' && p.id !== c.id);
+  let parts = tokenParts(card);
+  if (!parts.length && card.oracle_id){
+    const prints = await sf('/cards/search?unique=prints&q=' + encodeURIComponent(`oracleid:${card.oracle_id}`));
+    for (const p of (prints && prints.data) || []){ parts = tokenParts(p); if (parts.length) break; }
+  }
+  if (scanFound !== card) return;                 // scanned something else meanwhile
+  const seen = new Set();
+  parts = parts.filter(p => { const k = p.name + '|' + (p.type_line || ''); if (seen.has(k)) return false; seen.add(k); return true; });
+  for (const p of parts){
+    const t = await sf(p.uri.replace('https://api.scryfall.com', ''));
+    if (t) tokenCards.push(t);
+    await sleep(60);
+  }
+  if (scanFound !== card) return;
+  if (!tokenCards.length){ $('tlist').innerHTML = '<li><div class="meta">This card doesn\'t make any tokens.</div></li>'; return; }
+  $('tlist').innerHTML = tokenCards.map((t, i) => {
+    const s = summarize(t);
+    return `<li>${s.thumb ? `<img src="${esc(s.thumb)}" alt="">` : ''}<div><b>${esc(t.name)}</b><span class="meta">${esc(t.type_line || '')}</span></div><button data-tok="${i}" class="hot">Print</button></li>`;
+  }).join('');
+}
+
+$('tlist').addEventListener('click', e => {
+  const b = e.target.closest('button[data-tok]'); if (!b) return;
+  const t = tokenCards[+b.dataset.tok]; if (t) printCopies(summarize(t), b);
+});
+$('fprint').addEventListener('click', () => { if (scanFound) printCopies(summarize(scanFound), $('fprint')); });
+$('fstop').addEventListener('click', () => { stopFlag = true; $('fstop').textContent = 'Stopping after this copy…'; });
+
+// print N copies one at a time: each ends with tear space, with a pause so you can tear it off before the next
+async function printCopies(item, btn){
+  if (busy) return;
+  busy = true; stopFlag = false;
+  const n = qty, all = [...document.querySelectorAll('#sec-scan button.hot')];
+  all.forEach(b => b.disabled = true);
   try{
     if (!(await ensurePrinter())){ smsg('Connect your printer first (button at the top), or turn on Test mode in Settings.', true); return; }
-    smsg('Printing…');
-    const s = summarize(scanFound);
-    const job = await build(s.faces);
-    await output(job, s.name);
-    smsg(s.faces.length > 1 ? 'Printed! Double-faced: fold where the two faces meet.' : 'Printed!');
+    smsg('Getting ' + item.name + ' ready…');
+    const job = await build(item.faces);
+    if (S.test){ await output(job, item.name + (n > 1 ? ` (×${n}, printed one at a time)` : '')); smsg('Test print shown.'); return; }
+    if (n > 1){ $('fstop').hidden = false; $('fstop').textContent = 'Stop printing'; }
+    const printSecs = job.pix.H / DOTS_PER_MM / 60 + 1;   // portable printers run roughly 60–90mm per second
+    for (let i = 1; i <= n; i++){
+      smsg(`Printing ${item.name} — ${i} of ${n}…`);
+      await printer.write(job.bytes);
+      if (i === n || stopFlag) break;
+      for (let t = Math.ceil(printSecs + S.pause); t > 0 && !stopFlag; t--){
+        smsg(`Tear off copy ${i} — next in ${t}…`);
+        await sleep(1000);
+      }
+      if (stopFlag) break;
+    }
+    const extra = item.faces.length > 1 ? ' Double-faced: fold where the two faces meet.' : '';
+    smsg((stopFlag ? 'Stopped.' : n > 1 ? `Printed ${n} copies of ${item.name}.` : `Printed ${item.name}.`) + extra);
   }catch(e){
     smsg(e.message || String(e), true);
   }finally{
-    busy = false; $('fprint').disabled = false;
+    busy = false; all.forEach(b => b.disabled = false); $('fstop').hidden = true; progress(null);
   }
+}
+
+$('frescan').addEventListener('click', () => {
+  if (busy) return;
+  scanFound = null; lastHit = null; tokenCards = []; $('found').hidden = true; $('tokens').hidden = true; $('guide').classList.remove('lock');
+  startScan();
 });
 
 setPrinterUI();
 tryReconnect();
 
 // exposed for testing
-window.__chaos = { compose, dither, escpos, S, cleanName, similarity, parseCollector, grab, ocr: (c,m,w) => ocr(c,m,w) };
+window.__chaos = { compose, dither, escpos, S, cleanName, similarity, parseCollector, grab, ocr: (c,m,w) => ocr(c,m,w), showFound, setPrinter: p => { printer = p; setPrinterUI(); } };
 }
 </script>
 </body>
