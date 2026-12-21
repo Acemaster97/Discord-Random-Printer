@@ -43,6 +43,10 @@ button:disabled{opacity:.5;cursor:default}
  background:radial-gradient(circle at 30% 25%,#ff6b5e,var(--red) 45%,#5b1029 100%);box-shadow:0 10px 40px #e2453c55,inset 0 -6px 0 #0004;transition:transform .1s}
 #roll:active{transform:scale(.98)}
 #roll small{display:block;font:600 15px Inter,sans-serif;opacity:.85;margin-top:8px}
+#pmsg{margin:-6px 2px 12px;font-size:14px;color:var(--dim)}
+#pmsg.err{color:#ff8f86}
+#phelp{margin:-4px 0 16px}
+#phelp button{font-size:14px;min-height:40px;padding:6px 10px}
 #msg{min-height:24px;text-align:center;margin:14px 0 6px;color:var(--dim);font-size:15px}
 #msg.err{color:#ff8f86}
 .bar{height:6px;background:var(--line);border-radius:6px;overflow:hidden;margin:0 0 14px;visibility:hidden}
@@ -51,6 +55,8 @@ button:disabled{opacity:.5;cursor:default}
 .row button{flex:1}
 </style>
 <div class="status"><div class="dot" id="dot"></div><span id="pstat">Printer not connected</span><button id="connect">Connect</button></div>
+<div id="pmsg" role="status" hidden></div>
+<div id="phelp" class="row" hidden><button id="pall">Show all devices</button><button id="pble">Try Bluetooth LE</button></div>
 <section id="sec-chaos">
 <button id="roll">Chaos!<small>Roll &amp; print a card</small></button>
 <div id="msg" role="status"></div>
@@ -251,9 +257,11 @@ $('newgame').addEventListener('click', () => {
 });
 
 /* ---------- printer connections ---------- */
-async function connectSerial(port){
+async function connectSerial(port, showAll){
   if (!port){
-    port = await navigator.serial.requestPort({ filters:[{bluetoothServiceClassId:SPP}], allowedBluetoothServiceClassIds:[SPP] });
+    port = await navigator.serial.requestPort(showAll
+      ? { allowedBluetoothServiceClassIds:[SPP] }
+      : { filters:[{bluetoothServiceClassId:SPP}], allowedBluetoothServiceClassIds:[SPP] });
   }
   if (!port.readable && !port.writable) await port.open({ baudRate: 9600 });
   return {
@@ -300,10 +308,10 @@ async function connectBLE(){
   };
 }
 
-async function connect(){
+async function connect(showAll){
   if (S.conn === 'serial'){
     if (!('serial' in navigator)) throw new Error('This browser can\'t reach classic Bluetooth printers. Use Chrome on Android (version 137 or newer), or switch Connection type in Settings.');
-    printer = await connectSerial();
+    printer = await connectSerial(null, showAll);
   } else {
     if (!('bluetooth' in navigator)) throw new Error('This browser doesn\'t support Bluetooth. Use Chrome on Android.');
     printer = await connectBLE();
@@ -319,11 +327,44 @@ async function tryReconnect(){
   }catch{ printer = null; }
 }
 
+const pmsg = (t, err) => { const e = $('pmsg'); e.hidden = !t; e.textContent = t || ''; e.classList.toggle('err', !!err); };
+const chromeVersion = () => { const m = navigator.userAgent.match(/Chrome\/(\d+)/); return m ? +m[1] : 0; };
+
+// every step and failure is reported in the status area, which shows on both tabs
+async function doConnect(showAll){
+  $('phelp').hidden = true;
+  if (S.conn === 'serial' && !('serial' in navigator)){
+    const v = chromeVersion();
+    pmsg(v ? `This Chrome (version ${v}) can't talk to classic Bluetooth printers. Update Chrome from the Play Store, then reload this page.`
+           : 'This browser can\'t talk to classic Bluetooth printers. Open this page in Google Chrome.', true);
+    $('phelp').hidden = false;
+    return;
+  }
+  if (S.conn === 'ble' && !('bluetooth' in navigator)){ pmsg('This browser doesn\'t support Bluetooth. Open this page in Google Chrome.', true); return; }
+  const t0 = performance.now();
+  pmsg(S.conn === 'ble' ? 'Opening Chrome\'s Bluetooth list…' : 'Opening Chrome\'s printer list…');
+  const slow = setTimeout(() => { if (!printer){ pmsg('Still waiting on Chrome. If no list appeared, try one of the buttons below.'); $('phelp').hidden = false; } }, 6000);
+  try{
+    await connect(showAll);
+    pmsg('Printer connected. Ready for chaos.');
+  }catch(e){
+    const quick = performance.now() - t0 < 800;
+    if (e.name === 'NotFoundError') pmsg(quick ? 'Chrome didn\'t find a paired printer it can use. Try "Show all devices" below.' : 'No printer chosen.', quick);
+    else if (e.name === 'SecurityError' || e.name === 'NotAllowedError') pmsg('Chrome isn\'t allowed to use Bluetooth. In Android Settings → Apps → Chrome → Permissions, allow Nearby devices, then try again.', true);
+    else if (e.name === 'NetworkError' || /open/i.test(e.message || '')) pmsg('Found the printer but couldn\'t open it. Make sure it\'s on and not connected to another app or phone, then try again.', true);
+    else pmsg(`${e.name || 'Error'}: ${e.message || e}`, true);
+    $('phelp').hidden = false;
+  }finally{
+    clearTimeout(slow);
+  }
+}
+
 $('connect').addEventListener('click', async () => {
-  if (printer){ await printer.close(); printer = null; setPrinterUI(); say('Disconnected.'); return; }
-  try{ say('Choose your printer…'); await connect(); say('Printer connected. Ready for chaos.'); }
-  catch(e){ if (e.name === 'NotFoundError') say('No printer chosen.'); else say(e.message || String(e), true); }
+  if (printer){ await printer.close(); printer = null; setPrinterUI(); pmsg('Disconnected.'); return; }
+  doConnect(false);
 });
+$('pall').addEventListener('click', () => { S.conn = 'serial'; $('conn').value = 'serial'; store.set('settings', S); doConnect(true); });
+$('pble').addEventListener('click', () => { S.conn = 'ble'; $('conn').value = 'ble'; store.set('settings', S); doConnect(false); });
 
 /* ---------- Scryfall ---------- */
 async function randomCard(){
