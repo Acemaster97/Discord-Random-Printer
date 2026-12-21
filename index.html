@@ -66,6 +66,9 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 #hist a{color:var(--ink);text-decoration:none}
 #hist .meta{color:var(--dim);font-size:13px}
 #hist .n{color:var(--gold);font-weight:600;width:26px;text-align:center;flex:none}
+#hist li>div{flex:1;min-width:0}
+.acts{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+.acts button{min-height:34px;padding:4px 10px;font-size:13px;border-radius:9px}
 .empty{color:var(--dim);font-size:14px}
 </style>
 <h2>This game's chaos</h2>
@@ -123,6 +126,7 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
    <div class="meta" id="fmeta"></div>
    <div class="qty"><span>Copies</span><button id="qminus" aria-label="Fewer copies">−</button><output id="qty">1</output><button id="qplus" aria-label="More copies">+</button></div>
    <div class="row"><button id="fprint" class="hot">Print card</button><button id="frescan">Scan another</button></div>
+   <div class="row" style="margin-top:8px"><button id="ftext">Text only</button><button id="frules">Rulings</button></div>
   </div>
  </div>
  <div id="tokens" hidden>
@@ -235,7 +239,7 @@ sync();
 /* ---------- history ---------- */
 function renderHistory(){
   $('empty').style.display = history.length ? 'none' : '';
-  $('hist').innerHTML = history.map((c,i) => `<li><span class="n">${history.length - i}</span>${c.thumb?`<img src="${esc(c.thumb)}" alt="" loading="lazy">`:''}<div><a href="${esc(c.uri)}" target="_blank" rel="noopener"><b>${esc(c.name)}</b></a><div class="meta">${esc(c.type)}${c.cost?' · '+esc(c.cost):''}</div></div></li>`).join('');
+  $('hist').innerHTML = history.map((c,i) => `<li><span class="n">${history.length - i}</span>${c.thumb?`<img src="${esc(c.thumb)}" alt="" loading="lazy">`:''}<div><a href="${esc(c.uri)}" target="_blank" rel="noopener"><b>${esc(c.name)}</b></a><div class="meta">${esc(c.type)}${c.cost?' · '+esc(c.cost):''}</div><div class="acts"><button data-act="img" data-i="${i}">Reprint</button><button data-act="text" data-i="${i}">Text only</button><button data-act="rules" data-i="${i}">Rulings</button></div></div></li>`).join('');
   $('reprint').disabled = !history.length;
 }
 renderHistory();
@@ -379,7 +383,7 @@ function compose(images){
   return c;
 }
 
-function dither(canvas){
+function dither(canvas, mode = S.dither){
   const W = canvas.width, H = canvas.height;
   const px = canvas.getContext('2d').getImageData(0,0,W,H).data;
   const g = new Float32Array(W*H);
@@ -393,9 +397,9 @@ function dither(canvas){
     for (let x = 0; x < W; x++){
       const i = y*W + x, old = g[i], nv = old < 128 ? 0 : 255;
       out[i] = nv === 0 ? 1 : 0;
-      if (S.dither === 'thr') continue;
+      if (mode === 'thr') continue;
       const e = old - nv;
-      if (S.dither === 'fs'){
+      if (mode === 'fs'){
         if (x+1 < W) g[i+1] += e*7/16;
         if (y+1 < H){
           if (x > 0) g[i+W-1] += e*3/16;
@@ -437,6 +441,107 @@ function escpos({W, H, bits}){
   const all = new Uint8Array(len); let o = 0;
   for (const p of parts){ all.set(p, o); o += p.length; }
   return all;
+}
+
+/* ---------- text-only and rulings receipts ---------- */
+class Note extends Error {}   // a plain message, not an error
+function wrapLines(x, text, maxW){
+  const out = [];
+  for (const para of String(text).split('\n')){
+    let line = '';
+    for (const word of para.split(' ')){
+      const t = line ? line + ' ' + word : word;
+      if (!line || x.measureText(t).width <= maxW) line = t;
+      else { out.push(line); line = word; }
+    }
+    out.push(line);
+  }
+  return out;
+}
+// draw() runs twice: once to measure the height, once to paint
+function receipt(draw){
+  const W = S.paper, k = W / 576, m = Math.round(16 * k);
+  const pass = (x, paint) => {
+    let y = m;
+    const font = (size, o) => { x.font = `${o.italic ? 'italic ' : ''}${o.bold ? '700' : '400'} ${Math.round(size*k)}px "Helvetica Neue", Arial, sans-serif`; };
+    const r = {
+      text(str, size, o = {}){
+        if (!str) return;
+        font(size, o);
+        const lh = Math.round(size * k * 1.28), px = Math.round(size * k);
+        for (const ln of wrapLines(x, str, W - 2*m)){
+          if (paint){ x.textAlign = o.align || 'left'; x.fillText(ln, o.align === 'right' ? W - m : o.align === 'center' ? W/2 : m, y + px); }
+          y += lh;
+        }
+      },
+      split(left, right, size){   // name on the left, mana cost on the right when both fit
+        font(size, {bold:true});
+        const lw = x.measureText(left).width;
+        font(size, {});
+        const rw = right ? x.measureText(right).width : 0;
+        if (!right || lw + rw + 20*k > W - 2*m){ r.text(left, size, {bold:true}); r.text(right, size, {align:'right'}); return; }
+        if (paint){
+          font(size, {bold:true}); x.textAlign = 'left'; x.fillText(left, m, y + Math.round(size*k));
+          font(size, {}); x.textAlign = 'right'; x.fillText(right, W - m, y + Math.round(size*k));
+        }
+        y += Math.round(size * k * 1.28);
+      },
+      rule(gap = 8, thick = 2){ y += Math.round(gap*k); if (paint) x.fillRect(m, y, W - 2*m, Math.max(1, Math.round(thick*k))); y += Math.max(1, Math.round(thick*k)) + Math.round(gap*k); },
+      space(n){ y += Math.round(n*k); }
+    };
+    draw(r);
+    return y + m;
+  };
+  const probe = document.createElement('canvas').getContext('2d');
+  const H = pass(probe, false);
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, W, H); x.fillStyle = '#000';
+  pass(x, true);
+  return c;
+}
+function cardReceipt(card){
+  const faces = card.card_faces && card.card_faces.length ? card.card_faces : [card];
+  return receipt(r => faces.forEach((f, i) => {
+    if (i){ r.space(10); r.text('— — —', 22, {align:'center'}); r.space(4); }
+    r.split(f.name || card.name, f.mana_cost || (i ? '' : card.mana_cost) || '', 34);
+    r.rule(6, 2);
+    r.text(f.type_line || card.type_line || '', 25, {bold:true});
+    const rules = f.oracle_text != null ? f.oracle_text : (faces.length === 1 ? card.oracle_text : '');
+    if (rules){ r.space(8); r.text(rules, 26); }
+    const p = f.power != null ? f : card;
+    const stat = f.power != null || (faces.length === 1 && card.power != null) ? `${p.power}/${p.toughness}`
+      : f.loyalty != null ? `Loyalty ${f.loyalty}` : f.defense != null ? `Defense ${f.defense}` : '';
+    if (stat){ r.space(6); r.text(stat, 32, {bold:true, align:'right'}); }
+  }));
+}
+function rulingsReceipt(card, list){
+  return receipt(r => {
+    r.text('RULINGS', 22, {bold:true, align:'center'});
+    r.text(card.name, 30, {bold:true, align:'center'});
+    r.rule(8, 3);
+    list.forEach((ru, i) => {
+      if (i) r.rule(8, 1);
+      r.text(ru.published_at, 19, {italic:true});
+      r.text(ru.comment, 24);
+    });
+  });
+}
+const cardCache = new Map();
+async function fullCard(id){
+  if (cardCache.has(id)) return cardCache.get(id);
+  const c = await sf('/cards/' + id);
+  if (!c) throw new Error('Couldn\'t reach Scryfall for the card\'s text.');
+  cardCache.set(id, c);
+  return c;
+}
+function textJob(card){ const pix = dither(cardReceipt(card), 'thr'); return { pix, bytes: escpos(pix) }; }
+async function rulingsJob(card){
+  const res = await sf(`/cards/${card.id}/rulings`);
+  if (!res) throw new Error('Couldn\'t load rulings from Scryfall.');
+  if (!res.data.length) throw new Note(`${card.name} has no official rulings.`);
+  const pix = dither(rulingsReceipt(card, res.data), 'thr');
+  return { pix, bytes: escpos(pix), count: res.data.length };
 }
 
 function previewCanvas({W, H, bits}){
@@ -511,6 +616,26 @@ $('reprint').addEventListener('click', async () => {
     say(e.message || String(e), true);
   }finally{
     busy = false; $('reprint').disabled = !history.length; progress(null);
+  }
+});
+
+$('hist').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-act]'); if (!b || busy) return;
+  const c = history[+b.dataset.i]; if (!c) return;
+  const act = b.dataset.act;
+  busy = true;
+  document.querySelectorAll('#hist button').forEach(x => x.disabled = true);
+  try{
+    if (!(await ensurePrinter())) return;
+    say((act === 'rules' ? 'Getting rulings for ' : 'Reprinting ') + c.name + '…');
+    const job = act === 'img' ? await build(c.faces) : act === 'text' ? textJob(await fullCard(c.id)) : await rulingsJob(await fullCard(c.id));
+    await output(job, c.name + (act === 'text' ? ' (text only)' : act === 'rules' ? ' (rulings)' : ''));
+    say(act === 'rules' ? `Printed ${job.count} ruling${job.count > 1 ? 's' : ''} for ${c.name}.` : `Reprinted ${c.name}${act === 'text' ? ' as text' : ''}.`);
+  }catch(err){
+    say(err.message || String(err), !(err instanceof Note));
+  }finally{
+    busy = false; progress(null);
+    document.querySelectorAll('#hist button').forEach(x => x.disabled = false);
   }
 });
 
@@ -938,32 +1063,36 @@ async function loadTokens(card){
   if (!tokenCards.length){ $('tlist').innerHTML = '<li><div class="meta">This card doesn\'t make any tokens.</div></li>'; return; }
   $('tlist').innerHTML = tokenCards.map((t, i) => {
     const s = summarize(t);
-    return `<li>${s.thumb ? `<img src="${esc(s.thumb)}" alt="">` : ''}<div><b>${esc(t.name)}</b><span class="meta">${esc(t.type_line || '')}</span></div><button data-tok="${i}" class="hot">Print</button></li>`;
+    return `<li>${s.thumb ? `<img src="${esc(s.thumb)}" alt="">` : ''}<div><b>${esc(t.name)}</b><span class="meta">${esc(t.type_line || '')}</span></div><button data-tok="${i}" data-mode="text">Text</button><button data-tok="${i}" class="hot">Print</button></li>`;
   }).join('');
 }
 
 $('tlist').addEventListener('click', e => {
   const b = e.target.closest('button[data-tok]'); if (!b) return;
-  const t = tokenCards[+b.dataset.tok]; if (t) printCopies(summarize(t), b);
+  const t = tokenCards[+b.dataset.tok]; if (!t) return;
+  if (b.dataset.mode === 'text') printCopies(t.name + ' (text)', () => textJob(t));
+  else { const s = summarize(t); printCopies(t.name, () => build(s.faces), dfcNote(s)); }
 });
-$('fprint').addEventListener('click', () => { if (scanFound) printCopies(summarize(scanFound), $('fprint')); });
+$('fprint').addEventListener('click', () => { if (!scanFound) return; const s = summarize(scanFound); printCopies(s.name, () => build(s.faces), dfcNote(s)); });
+$('ftext').addEventListener('click', () => { const c = scanFound; if (c) printCopies(c.name + ' (text)', () => textJob(c)); });
+$('frules').addEventListener('click', () => { const c = scanFound; if (c) printCopies(c.name + ' rulings', () => rulingsJob(c), '', 1); });
 $('fstop').addEventListener('click', () => { stopFlag = true; $('fstop').textContent = 'Stopping after this copy…'; });
 
 // print N copies one at a time: each ends with tear space, with a pause so you can tear it off before the next
-async function printCopies(item, btn){
+async function printCopies(label, makeJob, note = '', n = qty){
   if (busy) return;
   busy = true; stopFlag = false;
-  const n = qty, all = [...document.querySelectorAll('#sec-scan button.hot')];
+  const all = [...document.querySelectorAll('#found button, #tlist button')];
   all.forEach(b => b.disabled = true);
   try{
     if (!(await ensurePrinter())){ smsg('Connect your printer first (button at the top), or turn on Test mode in Settings.', true); return; }
-    smsg('Getting ' + item.name + ' ready…');
-    const job = await build(item.faces);
-    if (S.test){ await output(job, item.name + (n > 1 ? ` (×${n}, printed one at a time)` : '')); smsg('Test print shown.'); return; }
+    smsg('Getting ' + label + ' ready…');
+    const job = await makeJob();
+    if (S.test){ await output(job, label + (n > 1 ? ` (×${n}, printed one at a time)` : '')); smsg('Test print shown.'); return; }
     if (n > 1){ $('fstop').hidden = false; $('fstop').textContent = 'Stop printing'; }
     const printSecs = job.pix.H / DOTS_PER_MM / 60 + 1;   // portable printers run roughly 60–90mm per second
     for (let i = 1; i <= n; i++){
-      smsg(`Printing ${item.name} — ${i} of ${n}…`);
+      smsg(`Printing ${label} — ${i} of ${n}…`);
       await printer.write(job.bytes);
       if (i === n || stopFlag) break;
       for (let t = Math.ceil(printSecs + S.pause); t > 0 && !stopFlag; t--){
@@ -972,14 +1101,14 @@ async function printCopies(item, btn){
       }
       if (stopFlag) break;
     }
-    const extra = item.faces.length > 1 ? ' Double-faced: fold where the two faces meet.' : '';
-    smsg((stopFlag ? 'Stopped.' : n > 1 ? `Printed ${n} copies of ${item.name}.` : `Printed ${item.name}.`) + extra);
+    smsg((stopFlag ? 'Stopped.' : n > 1 ? `Printed ${n} copies of ${label}.` : `Printed ${label}.`) + note);
   }catch(e){
-    smsg(e.message || String(e), true);
+    smsg(e.message || String(e), !(e instanceof Note));
   }finally{
     busy = false; all.forEach(b => b.disabled = false); $('fstop').hidden = true; progress(null);
   }
 }
+const dfcNote = s => s.faces.length > 1 ? ' Double-faced: fold where the two faces meet.' : '';
 
 $('frescan').addEventListener('click', () => {
   if (busy) return;
@@ -991,7 +1120,7 @@ setPrinterUI();
 tryReconnect();
 
 // exposed for testing
-window.__chaos = { compose, dither, escpos, S, cleanName, similarity, parseCollector, grab, ocr: (c,m,w) => ocr(c,m,w), showFound, setPrinter: p => { printer = p; setPrinterUI(); } };
+window.__chaos = { cardReceipt, rulingsReceipt, textJob, compose, dither, escpos, S, cleanName, similarity, parseCollector, grab, ocr: (c,m,w) => ocr(c,m,w), showFound, setPrinter: p => { printer = p; setPrinterUI(); } };
 }
 </script>
 </body>
