@@ -81,7 +81,10 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 #guide i{position:absolute;left:2%;right:18%;top:2%;height:12%;border:2px dashed #f2c14e;border-radius:6px}
 #guide em{position:absolute;left:2%;width:54%;bottom:1%;height:10%;border:2px dashed #f2c14e88;border-radius:6px}
 #camtip{position:absolute;left:0;right:0;bottom:10px;text-align:center;font-size:14px;text-shadow:0 1px 3px #000}
-#torch{position:absolute;top:10px;right:10px;min-height:40px;padding:6px 12px;font-size:14px;background:#000a}
+#torch,#camsw{position:absolute;top:10px;min-height:40px;padding:6px 12px;font-size:14px;background:#000a}
+#torch{right:10px}#camsw{left:10px}
+#dbg{margin-top:10px;display:grid;gap:6px}
+#dbg p{margin:0 0 6px;font-size:13px;color:var(--dim);overflow-wrap:anywhere}
 #found{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px;margin-top:14px;display:flex;gap:12px;align-items:center}
 #found img{width:84px;border-radius:6px;flex:none;background:#000}
 #found b{display:block;font-size:18px}
@@ -95,9 +98,12 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
   <video id="video" playsinline muted></video>
   <div id="guide"><i></i><em></em></div>
   <button id="torch" hidden>Light</button>
-  <div id="camtip">Fit the card in the frame, name inside the yellow box</div>
+  <button id="camsw" hidden>Switch camera</button>
+  <div id="camtip">Fit the card in the frame · tap to refocus</div>
  </div>
  <div id="smsg" role="status"></div>
+ <label class="chk" style="margin-top:10px;font-size:14px"><input type="checkbox" id="sdebug"> Show what the scanner sees</label>
+ <div id="dbg" hidden></div>
  <div id="found" hidden>
   <img id="fimg" alt="">
   <div style="flex:1">
@@ -599,8 +605,15 @@ async function startScan(){
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ smsg('This browser can\'t use the camera here. Open the app from its https:// address in Chrome.', true); return; }
   try{
     smsg('Starting camera…');
-    stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:{ideal:'environment'}, width:{ideal:1920}, height:{ideal:1080} }, audio:false });
-    const v = $('video'); v.srcObject = stream; await v.play();
+    await openCamera(store.get('camId', null));
+    // phones with several back lenses often hand over the ultra-wide, which can't focus up close: prefer the main lens
+    if (!store.get('camId', null)){
+      const cams = await backCameras();
+      const main = cams.find(c => /camera2 0\b/.test(c.label)) || cams[0];
+      const cur = stream.getVideoTracks()[0].getSettings().deviceId;
+      if (main && main.deviceId && main.deviceId !== cur){ stream.getTracks().forEach(t => t.stop()); await openCamera(main.deviceId); }
+    }
+    $('camsw').hidden = (await backCameras()).length < 2;
     const track = stream.getVideoTracks()[0];
     const caps = track.getCapabilities ? track.getCapabilities() : {};
     $('torch').hidden = !caps.torch;
@@ -618,11 +631,51 @@ async function startScan(){
   }
 }
 
+async function openCamera(deviceId){
+  const video = { width:{ideal:1920}, height:{ideal:1080} };
+  if (deviceId) video.deviceId = { exact: deviceId }; else video.facingMode = { ideal:'environment' };
+  try{ stream = await navigator.mediaDevices.getUserMedia({ video, audio:false }); }
+  catch(e){
+    if (!deviceId) throw e;
+    store.set('camId', null);                // saved camera gone: fall back to any back camera
+    return openCamera(null);
+  }
+  const v = $('video'); v.srcObject = stream; await v.play();
+}
+
+async function backCameras(){
+  try{
+    const all = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    const back = all.filter(d => !/front|user|facing front/i.test(d.label));
+    return (back.length ? back : all).sort((a,b) => a.label.localeCompare(b.label, undefined, {numeric:true}));
+  }catch{ return []; }
+}
+
 function stopScan(){
   clearInterval(scanTimer); scanTimer = null;
   if (stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
   $('video').srcObject = null; $('torch').hidden = true; torchOn = false;
 }
+
+$('camsw').addEventListener('click', async () => {
+  const cams = await backCameras(); if (cams.length < 2 || !stream) return;
+  const cur = stream.getVideoTracks()[0].getSettings().deviceId;
+  const next = cams[(cams.findIndex(c => c.deviceId === cur) + 1) % cams.length];
+  store.set('camId', next.deviceId);
+  stopScan(); lastHit = null; footSeen = null;
+  await startScan();
+  smsg('Switched to camera ' + (cams.indexOf(next) + 1) + ' of ' + cams.length + '. Use the one where the card text looks sharpest.');
+});
+
+// tap the picture to refocus
+$('video').addEventListener('click', async () => {
+  const t = stream && stream.getVideoTracks()[0]; if (!t || !t.getCapabilities) return;
+  const caps = t.getCapabilities();
+  try{
+    if (caps.focusMode && caps.focusMode.includes('single-shot')) await t.applyConstraints({advanced:[{focusMode:'single-shot'}]});
+    if (caps.focusMode && caps.focusMode.includes('continuous')) await t.applyConstraints({advanced:[{focusMode:'continuous'}]});
+  }catch{}
+});
 
 let torchOn = false;
 $('torch').addEventListener('click', async () => {
@@ -648,7 +701,17 @@ function grab(fx, fy, fw, fh, scale, invert){
   // grayscale + contrast stretch; the reader itself handles light-on-dark titles
   const im = x.getImageData(0,0,c.width,c.height), d = im.data;
   let lo = 255, hi = 0;
-  for (let i = 0; i < d.length; i += 4){ const l = 0.299*d[i]+0.587*d[i+1]+0.114*d[i+2]; d[i] = l; if (l<lo) lo=l; if (l>hi) hi=l; }
+  for (let i = 0; i < d.length; i += 4){ d[i] = 0.299*d[i]+0.587*d[i+1]+0.114*d[i+2]; }
+  if (!invert){
+    // light sharpen: helps slightly soft camera frames
+    const W = c.width, H = c.height, src = new Float32Array(W*H);
+    for (let i = 0; i < src.length; i++) src[i] = d[i*4];
+    for (let y = 1; y < H-1; y++) for (let xx = 1; xx < W-1; xx++){
+      const i = y*W+xx;
+      d[i*4] = Math.max(0, Math.min(255, 2*src[i] - (src[i-1]+src[i+1]+src[i-W]+src[i+W])/4));
+    }
+  }
+  for (let i = 0; i < d.length; i += 4){ const l = d[i]; if (l<lo) lo=l; if (l>hi) hi=l; }
   const span = Math.max(1, hi-lo);
   for (let i = 0; i < d.length; i += 4){ let l = (d[i]-lo)*255/span; if (invert) l = 255 - l; d[i]=d[i+1]=d[i+2]=l; }
   if (invert){
@@ -676,37 +739,155 @@ async function ocr(canvas, mode, whitelist){
   return data;
 }
 
+// a few overlapping strips for the name, tried in turn, so the card's exact position matters less
+const NAME_BANDS = [[0.0, 0.0, 0.84, 0.17], [0.0, 0.06, 0.84, 0.17], [0.0, 0.0, 0.84, 0.10]];
+let bandIx = 0, footSeen = null;
+const footCache = new Map();
+const NAME_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÀÁÂÄÉÈÊÍÓÖÚÛÜàáâäéèêíóöúûüñ ,'-";
+
+// newer cards: set code + number at the bottom identify the exact printing without reading the name
+async function cardFromFooter(info){
+  const fixes = s => [s, s.replace(/0/g,'O'), s.replace(/O/g,'0')].map(v => v.toLowerCase());
+  for (const set of info.sets.slice(0, 2)){
+    for (const code of new Set(fixes(set))){
+      for (const num of info.nums.slice(0, 1)){
+        const key = code + '/' + num;
+        if (!footCache.has(key)){ footCache.set(key, await sf(`/cards/${encodeURIComponent(code)}/${encodeURIComponent(num)}`)); await sleep(60); }
+        const c = footCache.get(key);
+        if (c) return c;
+      }
+    }
+  }
+  return null;
+}
+
+const partsCache = new Map();
+async function cardFromParts(cands){
+  const words = [...new Set(cands.join(' ').split(/\s+/).map(w => w.replace(/[^A-Za-z']/g,'')).filter(w => w.length >= 4))]
+    .sort((a,b) => b.length - a.length).slice(0, 2);
+  if (!words.length) return null;
+  const nameQ = words.map(w => `name:${w.toLowerCase()}`).join(' ');
+  const search = async q => {
+    if (!partsCache.has(q)){ partsCache.set(q, await sf('/cards/search?unique=cards&q=' + encodeURIComponent(q))); await sleep(60); }
+    return partsCache.get(q);
+  };
+
+  // cards whose name contains the words it could read
+  let res = await search(`${nameQ} game:paper`);
+  if (!res || !res.data) return null;
+  let list = res.data;
+  const typeWords = await readWords(TYPE_BANDS, '7');
+
+  // too many: narrow with the type line, tolerating a misread word
+  if ((res.total_cards || list.length) > 40){
+    if (!typeWords.length) return null;
+    const tw = typeWords.slice(0, 3), tries = [tw];
+    for (let i = 0; i < tw.length; i++) for (let j = i+1; j < tw.length; j++) if (tw.length > 2) tries.push([tw[i], tw[j]]);
+    if (tw.length > 1) tw.forEach(w => tries.push([w]));
+    list = null;
+    for (const ts of tries){
+      const r = await search(`${nameQ} ${ts.map(w => 't:' + w.toLowerCase()).join(' ')} game:paper`);
+      if (r && r.data && r.data.length <= 40){ list = r.data; break; }
+    }
+    if (!list) return null;
+  }
+  if (list.length === 1) return list[0];
+
+  // several left: pick the one whose type line and rules text best match what the camera reads
+  const rulesWords = await readWords([[0.0, 0.62, 0.92, 0.25]], '6');
+  const seen = new Set([...typeWords, ...rulesWords].map(w => w.toLowerCase()));
+  if (!seen.size) return null;
+  const textOf = c => [c.type_line, c.oracle_text, ...(c.card_faces||[]).map(f => (f.type_line||'') + ' ' + (f.oracle_text||''))].join(' ').toLowerCase();
+  const scored = list.map(c => {
+    const have = new Set(textOf(c).split(/[^a-z]+/).filter(w => w.length >= 4));
+    let hit = 0; seen.forEach(w => { if (have.has(w)) hit++; });
+    return { c, s: hit / seen.size };
+  }).sort((a,b) => b.s - a.s);
+  const [a, b] = scored;
+  return a.s >= 0.25 && a.s - (b ? b.s : 0) >= 0.1 ? a.c : null;
+}
+
+const TYPE_BANDS = [[0.0, 0.54, 0.84, 0.09], [0.0, 0.50, 0.84, 0.14]];   // the type line sits a little over halfway down
+async function readWords(bands, mode){
+  let words = [];
+  for (const [x, y, w, h] of bands){
+    const t = await ocr(grab(x, y, w, h, 2), mode, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ');
+    words = [...new Set(String(t.text||'').split(/\s+/).map(v => v.replace(/[^A-Za-z]/g,'')).filter(v => v.length >= 4))];
+    if (words.length >= 2) break;
+  }
+  return words;
+}
+
+function debugShow(nameImg, footImg, nameText, footText){
+  if (!$('sdebug').checked) return;
+  const box = $('dbg'); box.hidden = false; box.innerHTML = '';
+  for (const [img, t] of [[nameImg, nameText], [footImg, footText]]){
+    img.style.cssText = 'width:100%;background:#fff;border-radius:4px;display:block';
+    const p = document.createElement('p'); p.textContent = '“' + String(t||'').trim().replace(/\n/g,' / ') + '”';
+    box.append(img, p);
+  }
+}
+
+async function lockIn(card, info, exactKnown){
+  scanFound = card;
+  clearInterval(scanTimer); scanTimer = null;
+  if (navigator.vibrate) navigator.vibrate(60);
+  smsg('Found ' + card.name + '. Matching your version…');
+  const exact = exactKnown || await exactPrinting(card, info);
+  const print = exact || await newestPrinting(card);
+  stopScan();
+  showFound(print, !!exact);
+}
+
 async function scanTick(){
   if (scanBusy || !stream || scanFound || !worker || !$('video').videoWidth) return;
   scanBusy = true;
   try{
-    // generous crops so the card doesn't have to be lined up perfectly
-    const nameImg = grab(0.0, 0.0, 0.84, 0.17, 2);
+    const band = NAME_BANDS[bandIx++ % NAME_BANDS.length];
+    const nameImg = grab(band[0], band[1], band[2], band[3], 2);
     const footImg = grab(0.0, 0.87, 0.58, 0.13, 3, true); // footer text is light on the dark border
-    const r = await ocr(nameImg, '6', "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÀÁÂÄÉÈÊÍÓÖÚÛÜàáâäéèêíóöúûüñ ,'-");
+    const r = await ocr(nameImg, '6', NAME_CHARS);
+    const f = await ocr(footImg, '6', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/ •');
+    debugShow(nameImg, footImg, r.text, f.text);
+    const info = parseCollector(f.text);
     const cands = String(r.text||'').split('\n').map(cleanName)
       .filter(t => t.replace(/[^A-Za-z]/g,'').length >= 3)
       .sort((a,b) => b.length - a.length).slice(0, 2);
-    if (!cands.length){ lastHit = null; $('guide').classList.remove('lock'); return; }
-    let card = null, name = cands[0];
+
+    // 1) footer route
+    const fcard = info.sets.length && info.nums.length ? await cardFromFooter(info) : null;
+    if (fcard){
+      const nameAgrees = cands.some(c => similarity(c, frontName(fcard)) >= 0.45 || nameMatch(c, frontName(fcard)));
+      const sameAsBefore = footSeen === fcard.id;
+      footSeen = fcard.id;
+      if (nameAgrees || sameAsBefore){ $('guide').classList.add('lock'); await lockIn(fcard, info, fcard); return; }
+      smsg('Hold still… ' + fcard.name);
+    }
+
+    // 2) name route
+    if (!cands.length){ if (!fcard){ $('guide').classList.remove('lock'); if (!lastHit) smsg('Looking for a card name…'); } return; }
+    let card = null, name = cands[0], score = 0;
     for (const c of cands){
       const hit = await sf('/cards/named?fuzzy=' + encodeURIComponent(c));
-      if (hit && nameMatch(c, frontName(hit))){ card = hit; name = c; break; }
+      if (hit && nameMatch(c, frontName(hit))){ card = hit; name = c; score = similarity(c, frontName(hit)); break; }
     }
-    if (!card){ lastHit = null; smsg('Reading… “' + name + '”'); return; }
+    if (!card){
+      // 3) partial name: combine the words it could read with the type line, e.g. "…Emeritus…" + Human Wizard
+      const byParts = await cardFromParts(cands);
+      if (byParts){
+        $('guide').classList.add('lock');
+        if (lastHit && lastHit.oracle === byParts.oracle_id){ await lockIn(byParts, info, null); return; }
+        lastHit = { oracle: byParts.oracle_id };
+        smsg('Hold still… ' + byParts.name);
+        return;
+      }
+      if (!fcard) smsg('Reading… “' + name + '”'); return;
+    }
     $('guide').classList.add('lock');
-    if (!lastHit || lastHit.oracle !== card.oracle_id){ lastHit = { oracle: card.oracle_id, foot: footImg }; smsg('Hold still… ' + card.name); return; }
-    // read twice in a row: lock it in
-    scanFound = card;
-    clearInterval(scanTimer); scanTimer = null;
-    if (navigator.vibrate) navigator.vibrate(60);
-    smsg('Found ' + card.name + '. Matching your version…');
-    const f = await ocr(footImg, '6', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/ •');
-    const info = parseCollector(f.text);
-    const exact = await exactPrinting(card, info);
-    const print = exact || await newestPrinting(card);
-    stopScan();
-    showFound(print, !!exact);
+    // a clean read locks in at once; a shaky one needs to agree with the previous read
+    if (score >= 0.85 || (lastHit && lastHit.oracle === card.oracle_id)){ await lockIn(card, info, null); return; }
+    lastHit = { oracle: card.oracle_id };
+    smsg('Hold still… ' + card.name);
   }catch(e){
     smsg(e.message || String(e), true);
   }finally{
@@ -725,7 +906,7 @@ function showFound(card, exact){
 }
 
 $('frescan').addEventListener('click', () => {
-  scanFound = null; lastHit = null; $('found').hidden = true; $('guide').classList.remove('lock');
+  scanFound = null; lastHit = null; footSeen = null; $('found').hidden = true; $('guide').classList.remove('lock');
   startScan();
 });
 
