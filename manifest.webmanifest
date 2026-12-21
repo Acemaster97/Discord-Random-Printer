@@ -1,0 +1,16 @@
+{
+  "name": "Chaos Printer",
+  "short_name": "Chaos Printer",
+  "description": "Print random Magic cards, scanned cards, tokens and pictures on a Bluetooth receipt printer.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#140a1f",
+  "theme_color": "#140a1f",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
