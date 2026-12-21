@@ -79,7 +79,6 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 #guide{position:absolute;left:50%;top:50%;width:78%;aspect-ratio:63/88;transform:translate(-50%,-50%);border:3px solid #fff9;border-radius:14px;box-shadow:0 0 0 999px #0007;pointer-events:none}
 #guide.lock{border-color:#3ad07a}
 #guide i{position:absolute;left:2%;right:18%;top:2%;height:12%;border:2px dashed #f2c14e;border-radius:6px}
-#guide em{position:absolute;left:2%;width:54%;bottom:1%;height:10%;border:2px dashed #f2c14e88;border-radius:6px}
 #camtip{position:absolute;left:0;right:0;bottom:10px;text-align:center;font-size:14px;text-shadow:0 1px 3px #000}
 #torch,#camsw{position:absolute;top:10px;min-height:40px;padding:6px 12px;font-size:14px;background:#000a}
 #torch{right:10px}#camsw{left:10px}
@@ -96,7 +95,7 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 <section id="sec-scan" hidden>
  <div id="cam">
   <video id="video" playsinline muted></video>
-  <div id="guide"><i></i><em></em></div>
+  <div id="guide"><i></i></div>
   <button id="torch" hidden>Light</button>
   <button id="camsw" hidden>Switch camera</button>
   <div id="camtip">Fit the card in the frame · tap to refocus</div>
@@ -623,7 +622,7 @@ async function startScan(){
     if (!stream) return;
     smsg('Looking for a card name…');
     lastHit = null;
-    scanTimer = setInterval(scanTick, 700);
+    scanLoop();
   }catch(e){
     stopScan();
     smsg(e.name === 'NotAllowedError' ? 'Camera permission was blocked. Allow the camera for this site in Chrome\'s settings, then reopen this tab.'
@@ -651,8 +650,15 @@ async function backCameras(){
   }catch{ return []; }
 }
 
+async function scanLoop(){
+  if (scanTimer) return;
+  scanTimer = true;
+  while (scanTimer && stream && !scanFound){ await scanTick(); await sleep(30); }
+  scanTimer = null;
+}
+
 function stopScan(){
-  clearInterval(scanTimer); scanTimer = null;
+  scanTimer = null;
   if (stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
   $('video').srcObject = null; $('torch').hidden = true; torchOn = false;
 }
@@ -740,7 +746,8 @@ async function ocr(canvas, mode, whitelist){
 }
 
 // a few overlapping strips for the name, tried in turn, so the card's exact position matters less
-const NAME_BANDS = [[0.0, 0.0, 0.84, 0.17], [0.0, 0.06, 0.84, 0.17], [0.0, 0.0, 0.84, 0.10]];
+// [x, y, width, height, zoom, reading mode]: tested on real phone frames
+const NAME_BANDS = [[0.0, 0.0, 0.84, 0.17, 2.5, '6'], [0.0, 0.0, 0.84, 0.10, 2, '7'], [0.0, 0.05, 0.84, 0.15, 2.5, '6']];
 let bandIx = 0, footSeen = null;
 const footCache = new Map();
 const NAME_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÀÁÂÄÉÈÊÍÓÖÚÛÜàáâäéèêíóöúûüñ ,'-";
@@ -818,25 +825,19 @@ async function readWords(bands, mode){
   return words;
 }
 
-function debugShow(nameImg, footImg, nameText, footText){
+function debugShow(img, text){
   if (!$('sdebug').checked) return;
   const box = $('dbg'); box.hidden = false; box.innerHTML = '';
-  for (const [img, t] of [[nameImg, nameText], [footImg, footText]]){
-    img.style.cssText = 'width:100%;background:#fff;border-radius:4px;display:block';
-    const p = document.createElement('p'); p.textContent = '“' + String(t||'').trim().replace(/\n/g,' / ') + '”';
-    box.append(img, p);
-  }
+  img.style.cssText = 'width:100%;background:#fff;border-radius:4px;display:block';
+  const p = document.createElement('p'); p.textContent = '“' + String(text||'').trim().replace(/\n/g,' / ') + '”';
+  box.append(img, p);
 }
 
-async function lockIn(card, info, exactKnown){
-  scanFound = card;
-  clearInterval(scanTimer); scanTimer = null;
+async function lockIn(card){
+  scanFound = card; scanTimer = null;
   if (navigator.vibrate) navigator.vibrate(60);
-  smsg('Found ' + card.name + '. Matching your version…');
-  const exact = exactKnown || await exactPrinting(card, info);
-  const print = exact || await newestPrinting(card);
   stopScan();
-  showFound(print, !!exact);
+  showFound(card);
 }
 
 async function scanTick(){
@@ -844,50 +845,33 @@ async function scanTick(){
   scanBusy = true;
   try{
     const band = NAME_BANDS[bandIx++ % NAME_BANDS.length];
-    const nameImg = grab(band[0], band[1], band[2], band[3], 2);
-    const footImg = grab(0.0, 0.87, 0.58, 0.13, 3, true); // footer text is light on the dark border
-    const r = await ocr(nameImg, '6', NAME_CHARS);
-    const f = await ocr(footImg, '6', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/ •');
-    debugShow(nameImg, footImg, r.text, f.text);
-    const info = parseCollector(f.text);
+    const nameImg = grab(band[0], band[1], band[2], band[3], band[4]);
+    const r = await ocr(nameImg, band[5], NAME_CHARS);
+    debugShow(nameImg, r.text);
     const cands = String(r.text||'').split('\n').map(cleanName)
       .filter(t => t.replace(/[^A-Za-z]/g,'').length >= 3)
       .sort((a,b) => b.length - a.length).slice(0, 2);
+    if (!cands.length){ $('guide').classList.remove('lock'); if (!lastHit) smsg('Looking for a card name…'); return; }
 
-    // 1) footer route
-    const fcard = info.sets.length && info.nums.length ? await cardFromFooter(info) : null;
-    if (fcard){
-      const nameAgrees = cands.some(c => similarity(c, frontName(fcard)) >= 0.45 || nameMatch(c, frontName(fcard)));
-      const sameAsBefore = footSeen === fcard.id;
-      footSeen = fcard.id;
-      if (nameAgrees || sameAsBefore){ $('guide').classList.add('lock'); await lockIn(fcard, info, fcard); return; }
-      smsg('Hold still… ' + fcard.name);
-    }
-
-    // 2) name route
-    if (!cands.length){ if (!fcard){ $('guide').classList.remove('lock'); if (!lastHit) smsg('Looking for a card name…'); } return; }
     let card = null, name = cands[0], score = 0;
     for (const c of cands){
       const hit = await sf('/cards/named?fuzzy=' + encodeURIComponent(c));
       if (hit && nameMatch(c, frontName(hit))){ card = hit; name = c; score = similarity(c, frontName(hit)); break; }
     }
-    if (!card){
-      // 3) partial name: combine the words it could read with the type line, e.g. "…Emeritus…" + Human Wizard
-      const byParts = await cardFromParts(cands);
-      if (byParts){
-        $('guide').classList.add('lock');
-        if (lastHit && lastHit.oracle === byParts.oracle_id){ await lockIn(byParts, info, null); return; }
-        lastHit = { oracle: byParts.oracle_id };
-        smsg('Hold still… ' + byParts.name);
-        return;
-      }
-      if (!fcard) smsg('Reading… “' + name + '”'); return;
+    if (card){
+      $('guide').classList.add('lock');
+      // a clean read locks in at once; a shaky one needs to agree with the previous read
+      if (score >= 0.75 || (lastHit && lastHit.oracle === card.oracle_id)){ await lockIn(card); return; }
+      lastHit = { oracle: card.oracle_id }; smsg('Hold still… ' + card.name); return;
     }
-    $('guide').classList.add('lock');
-    // a clean read locks in at once; a shaky one needs to agree with the previous read
-    if (score >= 0.85 || (lastHit && lastHit.oracle === card.oracle_id)){ await lockIn(card, info, null); return; }
-    lastHit = { oracle: card.oracle_id };
-    smsg('Hold still… ' + card.name);
+    // only part of the name read (glare, blur): use the type line and rules text to work it out
+    const byParts = await cardFromParts(cands);
+    if (byParts){
+      $('guide').classList.add('lock');
+      if (lastHit && lastHit.oracle === byParts.oracle_id){ await lockIn(byParts); return; }
+      lastHit = { oracle: byParts.oracle_id }; smsg('Hold still… ' + byParts.name); return;
+    }
+    smsg('Reading… “' + name + '”');
   }catch(e){
     smsg(e.message || String(e), true);
   }finally{
@@ -895,12 +879,12 @@ async function scanTick(){
   }
 }
 
-function showFound(card, exact){
+function showFound(card){
   scanFound = card;
   const s = summarize(card);
   $('fimg').src = s.thumb;
   $('fname').textContent = card.name;
-  $('fmeta').textContent = `${card.set_name} · #${card.collector_number}` + (exact ? ' · matched your copy' : ' · newest version (couldn\'t read your set)');
+  $('fmeta').textContent = card.type_line || '';
   $('found').hidden = false;
   smsg('');
 }
