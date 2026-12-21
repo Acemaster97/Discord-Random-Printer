@@ -23,7 +23,15 @@ button:disabled{opacity:.5;cursor:default}
 <body>
 <main>
 <h1>Chaos Printer</h1>
-<p class="sub">At the beginning of your end step, choose a random nonland Magic card name.</p>
+<p class="sub" id="tagline">At the beginning of your end step, choose a random nonland Magic card name.</p>
+
+<style>
+.tabs{display:flex;gap:6px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:4px;margin-bottom:16px}
+.tabs button{flex:1;border:0;background:transparent;font-weight:600}
+.tabs button[aria-selected=true]{background:var(--red);color:#fff}
+[hidden]{display:none!important}
+</style>
+<div class="tabs" role="tablist"><button role="tab" id="tab-chaos" aria-selected="true">Chaos</button><button role="tab" id="tab-scan" aria-selected="false">Scan a card</button></div>
 
 <style>
 .status{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin-bottom:16px}
@@ -43,6 +51,7 @@ button:disabled{opacity:.5;cursor:default}
 .row button{flex:1}
 </style>
 <div class="status"><div class="dot" id="dot"></div><span id="pstat">Printer not connected</span><button id="connect">Connect</button></div>
+<section id="sec-chaos">
 <button id="roll">Chaos!<small>Roll &amp; print a card</small></button>
 <div id="msg" role="status"></div>
 <div class="bar" id="bar"><i></i></div>
@@ -62,6 +71,42 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 <h2>This game's chaos</h2>
 <ul id="hist"></ul>
 <p class="empty" id="empty">Nothing rolled yet this game.</p>
+</section>
+
+<style>
+#cam{position:relative;width:100%;aspect-ratio:3/4;background:#000;border-radius:18px;overflow:hidden}
+#cam video{width:100%;height:100%;object-fit:cover;display:block}
+#guide{position:absolute;left:50%;top:50%;width:78%;aspect-ratio:63/88;transform:translate(-50%,-50%);border:3px solid #fff9;border-radius:14px;box-shadow:0 0 0 999px #0007;pointer-events:none}
+#guide.lock{border-color:#3ad07a}
+#guide i{position:absolute;left:2%;right:18%;top:2%;height:12%;border:2px dashed #f2c14e;border-radius:6px}
+#guide em{position:absolute;left:2%;width:54%;bottom:1%;height:10%;border:2px dashed #f2c14e88;border-radius:6px}
+#camtip{position:absolute;left:0;right:0;bottom:10px;text-align:center;font-size:14px;text-shadow:0 1px 3px #000}
+#torch{position:absolute;top:10px;right:10px;min-height:40px;padding:6px 12px;font-size:14px;background:#000a}
+#found{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px;margin-top:14px;display:flex;gap:12px;align-items:center}
+#found img{width:84px;border-radius:6px;flex:none;background:#000}
+#found b{display:block;font-size:18px}
+#found .meta{color:var(--dim);font-size:13px;margin-bottom:10px}
+#found .row button{font-size:15px}
+#smsg{min-height:24px;text-align:center;margin:12px 0 0;color:var(--dim);font-size:15px}
+#smsg.err{color:#ff8f86}
+</style>
+<section id="sec-scan" hidden>
+ <div id="cam">
+  <video id="video" playsinline muted></video>
+  <div id="guide"><i></i><em></em></div>
+  <button id="torch" hidden>Light</button>
+  <div id="camtip">Fit the card in the frame, name inside the yellow box</div>
+ </div>
+ <div id="smsg" role="status"></div>
+ <div id="found" hidden>
+  <img id="fimg" alt="">
+  <div style="flex:1">
+   <b id="fname"></b>
+   <div class="meta" id="fmeta"></div>
+   <div class="row"><button id="fprint" style="background:var(--red);border-color:var(--red);color:#fff">Print copy</button><button id="frescan">Scan another</button></div>
+  </div>
+ </div>
+</section>
 
 <style>
 details{margin-top:28px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:4px 14px}
@@ -444,11 +489,268 @@ $('reprint').addEventListener('click', async () => {
   }
 });
 
+/* ---------- tabs ---------- */
+function showTab(name){
+  const scan = name === 'scan';
+  $('tab-chaos').setAttribute('aria-selected', String(!scan));
+  $('tab-scan').setAttribute('aria-selected', String(scan));
+  $('sec-chaos').hidden = scan; $('sec-scan').hidden = !scan;
+  $('tagline').textContent = scan ? 'Point your camera at a Magic card to print a copy.' : 'At the beginning of your end step, choose a random nonland Magic card name.';
+  scan ? startScan() : stopScan();
+}
+$('tab-chaos').addEventListener('click', () => showTab('chaos'));
+$('tab-scan').addEventListener('click', () => showTab('scan'));
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopScan(); else if (!$('sec-scan').hidden && !scanFound) startScan(); });
+
+/* ---------- scanner: text helpers ---------- */
+const norm = s => String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z ]/g,'').replace(/\s+/g,' ').trim();
+function cleanName(t){
+  return String(t||'').replace(/[|\[\]{}_~=<>]/g,' ').split('\n')[0]
+    .replace(/[^A-Za-z\u00C0-\u017F ,'\-]/g,' ').replace(/\s+/g,' ').trim()
+    .replace(/^(?:[a-z]|\W)+\s/, '').replace(/\s(?:[A-Za-z]|\W)$/, '').trim();
+}
+function similarity(a, b){
+  a = norm(a); b = norm(b);
+  if (!a || !b) return 0;
+  const m = a.length, n = b.length, d = Array.from({length:n+1}, (_,j) => j);
+  for (let i = 1; i <= m; i++){
+    let prev = d[0]; d[0] = i;
+    for (let j = 1; j <= n; j++){
+      const tmp = d[j];
+      d[j] = Math.min(d[j]+1, d[j-1]+1, prev + (a[i-1] === b[j-1] ? 0 : 1));
+      prev = tmp;
+    }
+  }
+  return 1 - d[n] / Math.max(m, n);
+}
+function nameMatch(read, real){
+  const a = norm(read), b = norm(real);
+  if (b.length >= 4 && a.includes(b)) return true;           // extra junk around the name
+  return similarity(a, b) >= 0.72 || similarity(a.slice(0, b.length + 1), b) >= 0.8;
+}
+function parseCollector(t){
+  const txt = String(t||'').toUpperCase().replace(/[•·*]/g,' ');
+  const nums = [];
+  const slash = txt.match(/\b0*(\d{1,4})\s*\/\s*\d{2,4}\b/);
+  if (slash) nums.push(slash[1]);
+  const lead = txt.match(/(?:^|\n)\s*[A-Z]?\s*0*(\d{1,4})\b/);
+  if (lead && !nums.includes(lead[1])) nums.push(lead[1]);
+  const skip = new Set(['EN','TM','THE','AND','LLC','WIZARDS','COAST','ILLUS','PROXY','NOT','FOR','SALE']);
+  const sets = [];
+  for (const m of txt.matchAll(/\b([A-Z0-9]{3,5})\b/g)){
+    const s = m[1];
+    if (skip.has(s) || /^\d+$/.test(s) || sets.includes(s)) continue;
+    sets.push(s);
+  }
+  return { nums, sets: sets.slice(0, 4) };
+}
+
+/* ---------- scanner: Scryfall ---------- */
+async function sf(path){
+  const r = await fetch('https://api.scryfall.com' + path, { headers:{Accept:'application/json'} });
+  return r.ok ? r.json() : null;
+}
+const frontName = c => (c.card_faces && c.card_faces[0].name) || c.name;
+async function exactPrinting(card, info){
+  // the collector number is read more reliably than the set code, so search by number and use the set code to break ties
+  const fixes = s => [s, s.replace(/0/g,'O'), s.replace(/O/g,'0'), s.replace(/1/g,'I'), s.replace(/5/g,'S')].map(v => v.toLowerCase());
+  const setGuesses = new Set(info.sets.flatMap(fixes));
+  for (const num of info.nums){
+    const res = await sf('/cards/search?unique=prints&q=' + encodeURIComponent(`oracleid:${card.oracle_id} cn:${num} game:paper`));
+    await sleep(80);
+    let list = (res && res.data) || [];
+    if (!list.length) continue;
+    const bySet = list.find(p => setGuesses.has(p.set));
+    if (bySet) return bySet;
+    const exactNum = list.filter(p => p.collector_number.replace(/^0+/, '') === num);
+    if (exactNum.length) list = exactNum;
+    return list.find(p => !/^(plst|sld)$/.test(p.set) && !p.promo) || list[0];
+  }
+  return null;
+}
+async function newestPrinting(card){
+  for (const extra of [' -is:promo', '']){
+    const res = await sf('/cards/search?unique=prints&order=released&dir=desc&q=' + encodeURIComponent(`oracleid:${card.oracle_id} game:paper${extra}`));
+    if (res && res.data && res.data.length) return res.data[0];
+    await sleep(80);
+  }
+  return card;
+}
+
+/* ---------- scanner: camera + OCR ---------- */
+let stream = null, scanTimer = null, worker = null, workerLoading = null, scanFound = null, lastHit = null, scanBusy = false;
+const smsg = (t, err) => { $('smsg').textContent = t; $('smsg').classList.toggle('err', !!err); };
+
+function loadTesseract(){
+  if (worker) return Promise.resolve(worker);
+  if (workerLoading) return workerLoading;
+  workerLoading = new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+    s.onload = async () => { try{ worker = await Tesseract.createWorker('eng'); res(worker); }catch(e){ rej(e); } };
+    s.onerror = () => rej(new Error('Couldn\'t load the text reader. Check your connection.'));
+    document.head.appendChild(s);
+  }).catch(e => { workerLoading = null; throw e; });
+  return workerLoading;
+}
+
+async function startScan(){
+  if (stream || scanFound) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ smsg('This browser can\'t use the camera here. Open the app from its https:// address in Chrome.', true); return; }
+  try{
+    smsg('Starting camera…');
+    stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:{ideal:'environment'}, width:{ideal:1920}, height:{ideal:1080} }, audio:false });
+    const v = $('video'); v.srcObject = stream; await v.play();
+    const track = stream.getVideoTracks()[0];
+    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    $('torch').hidden = !caps.torch;
+    if (caps.focusMode && caps.focusMode.includes('continuous')) track.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{});
+    smsg('Loading the text reader (first time takes a few seconds)…');
+    await loadTesseract();
+    if (!stream) return;
+    smsg('Looking for a card name…');
+    lastHit = null;
+    scanTimer = setInterval(scanTick, 700);
+  }catch(e){
+    stopScan();
+    smsg(e.name === 'NotAllowedError' ? 'Camera permission was blocked. Allow the camera for this site in Chrome\'s settings, then reopen this tab.'
+       : e.name === 'NotFoundError' ? 'No camera found on this device.' : (e.message || String(e)), true);
+  }
+}
+
+function stopScan(){
+  clearInterval(scanTimer); scanTimer = null;
+  if (stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
+  $('video').srcObject = null; $('torch').hidden = true; torchOn = false;
+}
+
+let torchOn = false;
+$('torch').addEventListener('click', async () => {
+  const t = stream && stream.getVideoTracks()[0]; if (!t) return;
+  torchOn = !torchOn;
+  try{ await t.applyConstraints({advanced:[{torch:torchOn}]}); }catch{ torchOn = false; }
+  $('torch').textContent = torchOn ? 'Light off' : 'Light';
+});
+
+// crop a region of the card guide (fractions of the guide box) from the live video, scaled up and cleaned for OCR
+function grab(fx, fy, fw, fh, scale, invert){
+  const v = $('video'), g = $('guide');
+  const vr = v.getBoundingClientRect(), gr = g.getBoundingClientRect();
+  const k = Math.max(vr.width / v.videoWidth, vr.height / v.videoHeight);
+  const offX = (vr.width - v.videoWidth*k)/2, offY = (vr.height - v.videoHeight*k)/2;
+  const sx = (gr.left - vr.left + gr.width*fx - offX)/k, sy = (gr.top - vr.top + gr.height*fy - offY)/k;
+  const sw = gr.width*fw/k, sh = gr.height*fh/k;
+  const c = document.createElement('canvas');
+  c.width = Math.round(sw*scale); c.height = Math.round(sh*scale);
+  const x = c.getContext('2d', {willReadFrequently:true});
+  x.imageSmoothingQuality = 'high';
+  x.drawImage(v, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  // grayscale + contrast stretch; the reader itself handles light-on-dark titles
+  const im = x.getImageData(0,0,c.width,c.height), d = im.data;
+  let lo = 255, hi = 0;
+  for (let i = 0; i < d.length; i += 4){ const l = 0.299*d[i]+0.587*d[i+1]+0.114*d[i+2]; d[i] = l; if (l<lo) lo=l; if (l>hi) hi=l; }
+  const span = Math.max(1, hi-lo);
+  for (let i = 0; i < d.length; i += 4){ let l = (d[i]-lo)*255/span; if (invert) l = 255 - l; d[i]=d[i+1]=d[i+2]=l; }
+  if (invert){
+    // local threshold: keeps small text readable even when the card and the table are different shades
+    const W = c.width, H = c.height, r = Math.max(8, Math.round(H*0.06)), ii = new Float64Array((W+1)*(H+1));
+    for (let y = 0; y < H; y++){ let row = 0; for (let xx = 0; xx < W; xx++){ row += d[(y*W+xx)*4]; ii[(y+1)*(W+1)+xx+1] = ii[y*(W+1)+xx+1] + row; } }
+    const g = new Uint8ClampedArray(W*H);
+    for (let y = 0; y < H; y++){
+      const y0 = Math.max(0,y-r), y1 = Math.min(H,y+r+1);
+      for (let xx = 0; xx < W; xx++){
+        const x0 = Math.max(0,xx-r), x1 = Math.min(W,xx+r+1);
+        const s = ii[y1*(W+1)+x1] - ii[y0*(W+1)+x1] - ii[y1*(W+1)+x0] + ii[y0*(W+1)+x0];
+        g[y*W+xx] = d[(y*W+xx)*4] < s/((y1-y0)*(x1-x0)) - 12 ? 0 : 255;
+      }
+    }
+    for (let i = 0; i < g.length; i++){ d[i*4]=d[i*4+1]=d[i*4+2]=g[i]; }
+  }
+  x.putImageData(im,0,0);
+  return c;
+}
+
+async function ocr(canvas, mode, whitelist){
+  await worker.setParameters({ tessedit_pageseg_mode: mode, tessedit_char_whitelist: whitelist });
+  const { data } = await worker.recognize(canvas);
+  return data;
+}
+
+async function scanTick(){
+  if (scanBusy || !stream || scanFound || !worker || !$('video').videoWidth) return;
+  scanBusy = true;
+  try{
+    // generous crops so the card doesn't have to be lined up perfectly
+    const nameImg = grab(0.0, 0.0, 0.84, 0.17, 2);
+    const footImg = grab(0.0, 0.87, 0.58, 0.13, 3, true); // footer text is light on the dark border
+    const r = await ocr(nameImg, '6', "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÀÁÂÄÉÈÊÍÓÖÚÛÜàáâäéèêíóöúûüñ ,'-");
+    const cands = String(r.text||'').split('\n').map(cleanName)
+      .filter(t => t.replace(/[^A-Za-z]/g,'').length >= 3)
+      .sort((a,b) => b.length - a.length).slice(0, 2);
+    if (!cands.length){ lastHit = null; $('guide').classList.remove('lock'); return; }
+    let card = null, name = cands[0];
+    for (const c of cands){
+      const hit = await sf('/cards/named?fuzzy=' + encodeURIComponent(c));
+      if (hit && nameMatch(c, frontName(hit))){ card = hit; name = c; break; }
+    }
+    if (!card){ lastHit = null; smsg('Reading… “' + name + '”'); return; }
+    $('guide').classList.add('lock');
+    if (!lastHit || lastHit.oracle !== card.oracle_id){ lastHit = { oracle: card.oracle_id, foot: footImg }; smsg('Hold still… ' + card.name); return; }
+    // read twice in a row: lock it in
+    scanFound = card;
+    clearInterval(scanTimer); scanTimer = null;
+    if (navigator.vibrate) navigator.vibrate(60);
+    smsg('Found ' + card.name + '. Matching your version…');
+    const f = await ocr(footImg, '6', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/ •');
+    const info = parseCollector(f.text);
+    const exact = await exactPrinting(card, info);
+    const print = exact || await newestPrinting(card);
+    stopScan();
+    showFound(print, !!exact);
+  }catch(e){
+    smsg(e.message || String(e), true);
+  }finally{
+    scanBusy = false;
+  }
+}
+
+function showFound(card, exact){
+  scanFound = card;
+  const s = summarize(card);
+  $('fimg').src = s.thumb;
+  $('fname').textContent = card.name;
+  $('fmeta').textContent = `${card.set_name} · #${card.collector_number}` + (exact ? ' · matched your copy' : ' · newest version (couldn\'t read your set)');
+  $('found').hidden = false;
+  smsg('');
+}
+
+$('frescan').addEventListener('click', () => {
+  scanFound = null; lastHit = null; $('found').hidden = true; $('guide').classList.remove('lock');
+  startScan();
+});
+
+$('fprint').addEventListener('click', async () => {
+  if (busy || !scanFound) return;
+  busy = true; $('fprint').disabled = true;
+  try{
+    if (!(await ensurePrinter())){ smsg('Connect your printer first (button at the top), or turn on Test mode in Settings.', true); return; }
+    smsg('Printing…');
+    const s = summarize(scanFound);
+    const job = await build(s.faces);
+    await output(job, s.name);
+    smsg(s.faces.length > 1 ? 'Printed! Double-faced: fold where the two faces meet.' : 'Printed!');
+  }catch(e){
+    smsg(e.message || String(e), true);
+  }finally{
+    busy = false; $('fprint').disabled = false;
+  }
+});
+
 setPrinterUI();
 tryReconnect();
 
 // exposed for testing
-window.__chaos = { compose, dither, escpos, S };
+window.__chaos = { compose, dither, escpos, S, cleanName, similarity, parseCollector, grab, ocr: (c,m,w) => ocr(c,m,w) };
 }
 </script>
 </body>
