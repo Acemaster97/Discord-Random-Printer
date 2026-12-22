@@ -90,7 +90,10 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 #cam video{width:100%;height:100%;object-fit:cover;display:block}
 #guide{position:absolute;left:50%;top:50%;width:78%;aspect-ratio:63/88;transform:translate(-50%,-50%);border:3px solid #fff9;border-radius:14px;box-shadow:0 0 0 999px #0007;pointer-events:none}
 #guide.lock{border-color:#3ad07a}
-#guide i{position:absolute;left:2%;right:18%;top:2%;height:12%;border:2px dashed #f2c14e;border-radius:6px}
+#guide.seen{opacity:0}
+#outline{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#outline polygon{fill:#3ad07a22;stroke:#3ad07a;stroke-width:3;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+#outline polygon[points=""]{display:none}
 #camtip{position:absolute;left:0;right:0;bottom:10px;text-align:center;font-size:14px;text-shadow:0 1px 3px #000}
 #torch,#camsw{position:absolute;top:10px;min-height:40px;padding:6px 12px;font-size:14px;background:#000a}
 #torch{right:10px}#camsw{left:10px}
@@ -120,10 +123,11 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 <section id="sec-scan" hidden>
  <div id="cam">
   <video id="video" playsinline muted></video>
-  <div id="guide"><i></i></div>
+  <div id="guide"></div>
+  <svg id="outline" viewBox="0 0 300 400" preserveAspectRatio="none" aria-hidden="true"><polygon points=""/></svg>
   <button id="torch" hidden>Light</button>
   <button id="camsw" hidden>Switch camera</button>
-  <div id="camtip">Fit the card in the frame · tap to refocus</div>
+  <div id="camtip">Show the whole card · tap to refocus</div>
  </div>
  <div id="smsg" role="status"></div>
  <label class="chk" style="margin-top:10px;font-size:14px"><input type="checkbox" id="sdebug"> Show what the scanner sees</label>
@@ -837,9 +841,9 @@ async function startScan(){
     smsg('Loading the text reader (first time takes a few seconds)…');
     await loadTesseract();
     if (!stream) return;
-    smsg('Looking for a card name…');
-    lastHit = null;
-    scanLoop();
+    smsg('Looking for a card…');
+    lastHit = null; tries = 0;
+    scanLoop(); outlineLoop();
   }catch(e){
     stopScan();
     smsg(e.name === 'NotAllowedError' ? 'Camera permission was blocked. Allow the camera for this site in Chrome\'s settings, then reopen this tab.'
@@ -908,19 +912,176 @@ $('torch').addEventListener('click', async () => {
   $('torch').textContent = torchOn ? 'Light off' : 'Light';
 });
 
-// crop a region of the card guide (fractions of the guide box) from the live video, scaled up and cleaned for OCR
-function grab(fx, fy, fw, fh, scale, invert){
-  const v = $('video'), g = $('guide');
-  const vr = v.getBoundingClientRect(), gr = g.getBoundingClientRect();
-  const k = Math.max(vr.width / v.videoWidth, vr.height / v.videoHeight);
-  const offX = (vr.width - v.videoWidth*k)/2, offY = (vr.height - v.videoHeight*k)/2;
-  const sx = (gr.left - vr.left + gr.width*fx - offX)/k, sy = (gr.top - vr.top + gr.height*fy - offY)/k;
-  const sw = gr.width*fw/k, sh = gr.height*fh/k;
-  const c = document.createElement('canvas');
-  c.width = Math.round(sw*scale); c.height = Math.round(sh*scale);
+/* ---------- scanner: find the card's edges ---------- */
+// the part of the video that is visible on screen, frozen so every read of one attempt uses the same picture
+function snapshot(maxW){
+  const v = $('video'), r = v.getBoundingClientRect(), ar = r.width / r.height;
+  let sw = v.videoWidth, sh = v.videoHeight;
+  if (sw / sh > ar) sw = sh * ar; else sh = sw / ar;
+  const k = Math.min(1, maxW / sw), c = document.createElement('canvas');
+  c.width = Math.round(sw * k); c.height = Math.round(sh * k);
   const x = c.getContext('2d', {willReadFrequently:true});
   x.imageSmoothingQuality = 'high';
-  x.drawImage(v, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  x.drawImage(v, (v.videoWidth - sw)/2, (v.videoHeight - sh)/2, sw, sh, 0, 0, c.width, c.height);
+  return c;
+}
+
+// returns up to 4 card-shaped outlines, best first: corners [top-left, top-right, bottom-right, bottom-left] as fractions of the picture
+const CARD_RATIO = 63 / 88;
+function findCards(canvas){
+  const W = 240, H = Math.round(canvas.height * W / canvas.width);
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d', {willReadFrequently:true});
+  x.imageSmoothingQuality = 'high'; x.drawImage(canvas, 0, 0, W, H);
+  const d = x.getImageData(0, 0, W, H).data, N = W * H;
+
+  // edge strength per pixel, from whichever colour channel changes most (a teal sleeve on red wood has little brightness difference)
+  const gx = new Float32Array(N), gy = new Float32Array(N), mag = new Float32Array(N);
+  for (let y = 1; y < H-1; y++) for (let i = y*W+1, e = y*W+W-1; i < e; i++){
+    for (let ch = 0; ch < 3; ch++){
+      const p = i*4 + ch, u = p - W*4, l = p + W*4;
+      const dx = d[u+4] + 2*d[p+4] + d[l+4] - d[u-4] - 2*d[p-4] - d[l-4];
+      const dy = d[l-4] + 2*d[l] + d[l+4] - d[u-4] - 2*d[u] - d[u+4];
+      const m = Math.hypot(dx, dy);
+      if (m > mag[i]){ mag[i] = m; gx[i] = dx; gy[i] = dy; }
+    }
+  }
+  const sorted = Float32Array.from(mag).sort();
+  const thr = Math.max(28, sorted[Math.floor(N * 0.80)] * 0.8);
+
+  // straight lines (Hough), separately for the near-vertical sides [0] and near-horizontal sides [1]
+  const STEP = 1.5 * Math.PI/180, SPAN = 20, NA = SPAN*2 + 1, R = Math.ceil(Math.hypot(W, H)), NR = 2*R + 1;
+  const acc = [new Float32Array(NA*NR), new Float32Array(NA*NR)], maps = [new Uint8Array(N), new Uint8Array(N)];
+  const cos = [[],[]], sin = [[],[]];
+  for (let f = 0; f < 2; f++) for (let a = 0; a < NA; a++){ const t = (a - SPAN)*STEP + f*Math.PI/2; cos[f][a] = Math.cos(t); sin[f][a] = Math.sin(t); }
+  for (let y = 1; y < H-1; y++) for (let xx = 1; xx < W-1; xx++){
+    const i = y*W + xx; if (mag[i] < thr) continue;
+    const f = Math.abs(gx[i]) >= Math.abs(gy[i]) ? 0 : 1;
+    let t = Math.atan2(gy[i], gx[i]) - f*Math.PI/2;
+    t = ((t + Math.PI/2) % Math.PI + Math.PI) % Math.PI - Math.PI/2;
+    const mid = Math.round(t / STEP) + SPAN;
+    if (mid < -3 || mid > NA + 2) continue;
+    maps[f][i] = 1;
+    const w = Math.min(2, mag[i] / thr);
+    for (let a = Math.max(0, mid-4); a <= Math.min(NA-1, mid+4); a++) acc[f][a*NR + Math.round(xx*cos[f][a] + y*sin[f][a]) + R] += w;
+  }
+  const lines = [[],[]];
+  for (let f = 0; f < 2; f++){
+    const A = acc[f], floor = (f ? W : H) * 0.16;
+    for (let k = 0; k < 16; k++){
+      let best = floor, at = -1;
+      for (let i = 0; i < A.length; i++) if (A[i] > best){ best = A[i]; at = i; }
+      if (at < 0) break;
+      const a = Math.floor(at / NR), r = at % NR;
+      lines[f].push({ c: cos[f][a], s: sin[f][a], r: r - R, a });
+      for (let aa = Math.max(0, a-4); aa <= Math.min(NA-1, a+4); aa++) for (let rr = Math.max(0, r-3); rr <= Math.min(NR-1, r+3); rr++) A[aa*NR + rr] = 0;
+    }
+  }
+
+  // every pair of verticals with every pair of horizontals: keep the ones shaped like a card with real edges on all four sides
+  const cross = (p, q) => { const D = p.c*q.s - p.s*q.c; return [(p.r*q.s - q.r*p.s)/D, (p.c*q.r - q.c*p.r)/D]; };
+  const dist = (p, q) => Math.hypot(p[0]-q[0], p[1]-q[1]);
+  const support = (p, q, f) => {
+    const n = 44, nx = f ? 0 : 1, ny = f ? 1 : 0; let hit = 0;
+    for (let k = 0; k < n; k++){
+      const t = 0.06 + 0.88*k/(n-1), px = Math.round(p[0] + (q[0]-p[0])*t), py = Math.round(p[1] + (q[1]-p[1])*t);
+      for (let o = -1; o <= 1; o++){
+        const X = px + o*nx, Y = py + o*ny;
+        if (X >= 0 && Y >= 0 && X < W && Y < H && maps[f][Y*W+X]){ hit++; break; }
+      }
+    }
+    return hit / n;
+  };
+  const found = [];
+  const [V, Z] = lines;
+  for (let i = 0; i < V.length; i++) for (let j = 0; j < V.length; j++){
+    if (i === j || Math.abs(V[i].a - V[j].a) > 7) continue;
+    for (let m = 0; m < Z.length; m++) for (let n = 0; n < Z.length; n++){
+      if (m === n || Math.abs(Z[m].a - Z[n].a) > 7) continue;
+      const tl = cross(V[i], Z[m]), tr = cross(V[j], Z[m]);
+      if (tr[0] - tl[0] < W*0.28) continue;
+      const bl = cross(V[i], Z[n]);
+      if (bl[1] - tl[1] < H*0.28) continue;
+      const br = cross(V[j], Z[n]), q = [tl, tr, br, bl];
+      if (q.some(p => p[0] < -4 || p[1] < -4 || p[0] > W+4 || p[1] > H+4)) continue;
+      const top = dist(tl,tr), bot = dist(bl,br), left = dist(tl,bl), right = dist(tr,br);
+      const ratio = (top+bot)/(left+right), off = Math.abs(ratio/CARD_RATIO - 1);
+      if (off > 0.13 || Math.min(top,bot)/Math.max(top,bot) < 0.8 || Math.min(left,right)/Math.max(left,right) < 0.8) continue;
+      const cosA = Math.abs(((tr[0]-tl[0])*(bl[0]-tl[0]) + (tr[1]-tl[1])*(bl[1]-tl[1])) / (top*left));
+      if (cosA > 0.2) continue;
+      const sides = [support(tl,tr,1), support(bl,br,1), support(tl,bl,0), support(tr,br,0)];
+      const low = Math.min(...sides); if (low < 0.45) continue;
+      const area = (top+bot)*(left+right)/4/N;
+      found.push({ q: q.map(p => [p[0]/W, p[1]/H]), score: (sides[0]+sides[1]+sides[2]+sides[3])/4 + 0.4*low + 0.5*area - 1.2*off - 0.5*cosA });
+    }
+  }
+  found.sort((p, q) => q.score - p.score);
+  const out = [];
+  for (const h of found){
+    if (out.some(o => o.q.every((p, k) => Math.hypot(p[0]-h.q[k][0], p[1]-h.q[k][1]) < 0.022))) continue;
+    out.push(h); if (out.length === 4) break;
+  }
+  return out;
+}
+
+// copy a region of the card out of a tilted outline as if photographed straight on
+function flatten(src, quad, fx, fy, fw, fh, outW){
+  const P = quad.map(p => [p[0]*src.width, p[1]*src.height]);
+  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]] = P;
+  const dx1 = x1-x2, dx2 = x3-x2, dx3 = x0-x1+x2-x3, dy1 = y1-y2, dy2 = y3-y2, dy3 = y0-y1+y2-y3;
+  const D = dx1*dy2 - dx2*dy1, g = (dx3*dy2 - dx2*dy3)/D, h = (dx1*dy3 - dx3*dy1)/D;
+  const a = x1-x0+g*x1, b = x3-x0+h*x3, d = y1-y0+g*y1, e = y3-y0+h*y3;
+  const w = Math.round(outW*fw), hh = Math.round(outW/CARD_RATIO*fh);
+  const c = document.createElement('canvas'); c.width = w; c.height = hh;
+  const x = c.getContext('2d', {willReadFrequently:true}), im = x.createImageData(w, hh), o = im.data;
+  // only fetch the part of the picture that is needed
+  const at = (u, v) => { const z = g*u + h*v + 1; return [(a*u + b*v + x0)/z, (d*u + e*v + y0)/z]; };
+  const cs = [at(fx,fy), at(fx+fw,fy), at(fx,fy+fh), at(fx+fw,fy+fh)];
+  const bx = Math.max(0, Math.floor(Math.min(...cs.map(p=>p[0])))-1), by = Math.max(0, Math.floor(Math.min(...cs.map(p=>p[1])))-1);
+  const ex = Math.min(src.width, Math.ceil(Math.max(...cs.map(p=>p[0])))+2), ey = Math.min(src.height, Math.ceil(Math.max(...cs.map(p=>p[1])))+2);
+  const bw = Math.max(2, ex-bx), bh = Math.max(2, ey-by);
+  const s = src.getContext('2d').getImageData(bx, by, bw, bh).data;
+  for (let j = 0, k = 0; j < hh; j++) for (let i = 0; i < w; i++, k += 4){
+    const [X, Y] = at(fx + fw*(i+0.5)/w, fy + fh*(j+0.5)/hh);
+    const px = Math.max(0, Math.min(bw-1.01, X-bx-0.5)), py = Math.max(0, Math.min(bh-1.01, Y-by-0.5));
+    const ix = px|0, iy = py|0, tx = px-ix, ty = py-iy, n = (iy*bw+ix)*4, m = n + bw*4;
+    for (let ch = 0; ch < 3; ch++) o[k+ch] = (s[n+ch]*(1-tx) + s[n+4+ch]*tx)*(1-ty) + (s[m+ch]*(1-tx) + s[m+4+ch]*tx)*ty;
+    o[k+3] = 255;
+  }
+  x.putImageData(im, 0, 0);
+  return c;
+}
+
+// live green outline, refreshed on its own so it follows the card while the text reader works in the background
+function showOutline(q){
+  $('outline').firstElementChild.setAttribute('points', q ? q.map(p => (p[0]*300).toFixed(1) + ',' + (p[1]*400).toFixed(1)).join(' ') : '');
+  $('guide').classList.toggle('seen', !!q);
+}
+async function outlineLoop(){
+  let missed = 0;
+  while (scanTimer && stream && !scanFound){
+    if ($('video').videoWidth){
+      const best = findCards(snapshot(480))[0];
+      if (best){ missed = 0; showOutline(best.q); } else if (++missed > 3) showOutline(null);
+    }
+    await sleep(140);
+  }
+  showOutline(null);
+}
+
+// where the current attempt reads from: a frozen picture plus the outline being tried (null = the fixed frame on screen)
+let view = null;
+const guideQuad = () => {
+  const v = $('video').getBoundingClientRect(), g = $('guide').getBoundingClientRect();
+  const l = (g.left-v.left)/v.width, t = (g.top-v.top)/v.height, r = (g.right-v.left)/v.width, b = (g.bottom-v.top)/v.height;
+  return [[l,t],[r,t],[r,b],[l,b]];
+};
+const turned = q => [q[2], q[3], q[0], q[1]];   // the same outline read upside down
+
+// copy a region of the card (fractions of its width and height), flattened and cleaned for the text reader
+function grab(fx, fy, fw, fh, outW, invert){
+  const c = flatten(view.pic, view.quad, fx, fy, fw, fh, outW);
+  const x = c.getContext('2d', {willReadFrequently:true});
   // grayscale + contrast stretch; the reader itself handles light-on-dark titles
   const im = x.getImageData(0,0,c.width,c.height), d = im.data;
   let lo = 255, hi = 0;
@@ -962,10 +1123,24 @@ async function ocr(canvas, mode, whitelist){
   return data;
 }
 
-// a few overlapping strips for the name, tried in turn, so the card's exact position matters less
-// [x, y, width, height, zoom, reading mode]: tested on real phone frames
-const NAME_BANDS = [[0.0, 0.0, 0.84, 0.17, 2.5, '6'], [0.0, 0.0, 0.84, 0.10, 2, '7'], [0.0, 0.05, 0.84, 0.15, 2.5, '6']];
-let bandIx = 0, footSeen = null;
+// strips to read the name from: [x, y, width, height, card width in pixels, reading mode]
+const FLAT = {                                       // straightened card
+  exact: [0.05,  0.030, 0.80, 0.090, 900, '7'],      // outline is the card's own edge
+  low:   [0.03,  0.040, 0.84, 0.130, 900, '6'],      // outline is a sleeve or binder pocket, so the name sits lower
+  high:  [0.00, -0.040, 0.86, 0.130, 900, '6']       // outline is the card's inner frame, so the name sits higher
+};
+const GUIDE_BANDS = [[0.0, 0.0, 0.84, 0.17, 900, '6'], [0.0, 0.05, 0.84, 0.15, 900, '6']];         // no outline found: use the frame
+let tries = 0, footSeen = null;
+
+// decide what to look at next: mostly the best outline, but keep checking the other explanations
+// (sleeve edge instead of card edge, card upside down, no usable outline)
+function pickView(){
+  const pic = snapshot(1200), cards = findCards(pic), n = tries++;
+  if (!cards.length || n % 8 === 7) return { pic, quad: guideQuad(), band: GUIDE_BANDS[(cards.length ? n >> 3 : n) % 2], flat: false };
+  const best = cards[0].q, alt = (cards[1 + (n >> 3) % 3] || cards[0]).q;
+  const [quad, band] = [[best, FLAT.exact], [best, FLAT.low], [best, FLAT.high], [alt, FLAT.low], [best, FLAT.exact], [turned(best), FLAT.low], [alt, FLAT.exact]][n % 8];
+  return { pic, quad, band, flat: true };
+}
 const footCache = new Map();
 const NAME_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÀÁÂÄÉÈÊÍÓÖÚÛÜàáâäéèêíóöúûüñ ,'-";
 
@@ -1035,7 +1210,7 @@ const TYPE_BANDS = [[0.0, 0.54, 0.84, 0.09], [0.0, 0.50, 0.84, 0.14]];   // the 
 async function readWords(bands, mode){
   let words = [];
   for (const [x, y, w, h] of bands){
-    const t = await ocr(grab(x, y, w, h, 2), mode, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ');
+    const t = await ocr(grab(x, y, w, h, 900), mode, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ');
     words = [...new Set(String(t.text||'').split(/\s+/).map(v => v.replace(/[^A-Za-z]/g,'')).filter(v => v.length >= 4))];
     if (words.length >= 2) break;
   }
@@ -1061,14 +1236,15 @@ async function scanTick(){
   if (scanBusy || !stream || scanFound || !worker || !$('video').videoWidth) return;
   scanBusy = true;
   try{
-    const band = NAME_BANDS[bandIx++ % NAME_BANDS.length];
+    view = pickView();
+    const band = view.band;
     const nameImg = grab(band[0], band[1], band[2], band[3], band[4]);
     const r = await ocr(nameImg, band[5], NAME_CHARS);
     debugShow(nameImg, r.text);
     const cands = String(r.text||'').split('\n').map(cleanName)
       .filter(t => t.replace(/[^A-Za-z]/g,'').length >= 3)
       .sort((a,b) => b.length - a.length).slice(0, 2);
-    if (!cands.length){ $('guide').classList.remove('lock'); if (!lastHit) smsg('Looking for a card name…'); return; }
+    if (!cands.length){ $('guide').classList.remove('lock'); if (!lastHit) smsg(view.flat ? 'Card found. Reading the name…' : 'Looking for a card…'); return; }
 
     let card = null, name = cands[0], score = 0;
     for (const c of cands){
@@ -1266,7 +1442,7 @@ tryReconnect();
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 
 // exposed for testing
-window.__chaos = { cardReceipt, rulingsReceipt, textJob, compose, dither, escpos, S, cleanName, similarity, parseCollector, grab, ocr: (c,m,w) => ocr(c,m,w), showFound, setPrinter: p => { printer = p; setPrinterUI(); } };
+window.__chaos = { cardReceipt, rulingsReceipt, textJob, compose, dither, escpos, S, cleanName, similarity, parseCollector, grab, findCards, flatten, ocr: (c,m,w) => ocr(c,m,w), showFound, setPrinter: p => { printer = p; setPrinterUI(); } };
 }
 </script>
 </body>
