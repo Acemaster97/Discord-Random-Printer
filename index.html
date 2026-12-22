@@ -190,6 +190,9 @@ input[type=range]{width:100%;accent-color:var(--gold)}
  </label>
  <label>Extra paper after printing, for tearing (mm)<input type="number" id="feed" min="0" max="60" step="1" inputmode="numeric"></label>
  <label>Pause between copies, to tear each one off (seconds)<input type="number" id="pause" min="0" max="30" step="1" inputmode="numeric"></label>
+ <label>Sending speed (lower it if a print ever comes out as random letters)
+  <select id="speed"><option value="slow">Slow, safest</option><option value="normal">Normal</option><option value="fast">Fast</option></select>
+ </label>
  <label>Connection type
   <select id="conn"><option value="serial">Classic Bluetooth (most receipt printers)</option><option value="ble">Bluetooth Low Energy</option></select>
  </label>
@@ -213,6 +216,7 @@ const QUERY = '-t:land game:paper unique:cards include:extras -is:playtest -st:t
 const SPP = '00001101-0000-1000-8000-00805f9b34fb';
 const BLE_SERVICES = ['000018f0-0000-1000-8000-00805f9b34fb','e7810a71-73ae-499d-8c15-faa9aef0c3f2','49535343-fe7d-4ae5-8fa9-9fafd205e455','0000ff00-0000-1000-8000-00805f9b34fb','0000ffe0-0000-1000-8000-00805f9b34fb','0000fee7-0000-1000-8000-00805f9b34fb','0000ae30-0000-1000-8000-00805f9b34fb'];
 const DOTS_PER_MM = 8; // 203 dpi
+const SEND_RATE = { slow: 10000, normal: 18000, fast: 30000 };   // bytes per second over classic Bluetooth
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -220,7 +224,7 @@ const store = {
   set(k, v){ try{ localStorage.setItem('chaos.'+k, JSON.stringify(v)); }catch{} }
 };
 
-const S = Object.assign({size:'real', paper:576, light:15, cont:1.1, dither:'fs', feed:18, pause:3, conn:'serial', test:false}, store.get('settings', {}));
+const S = Object.assign({size:'real', paper:576, light:15, cont:1.1, dither:'fs', feed:18, pause:3, speed:'normal', conn:'serial', test:false}, store.get('settings', {}));
 let history = store.get('history', []);
 let printer = null;   // {type, write(bytes), close()}
 let lastBytes = null;
@@ -252,7 +256,7 @@ function bindSeg(id, key, num){
 }
 bindSeg('size','size'); bindSeg('paper','paper',true);
 const sync = () => { $('lightv').textContent = (S.light>0?'+':'')+S.light; $('contv').textContent = S.cont.toFixed(2)+'×'; };
-for (const [id,key,num] of [['light','light',1],['cont','cont',1],['dither','dither'],['feed','feed',1],['pause','pause',1],['conn','conn']]){
+for (const [id,key,num] of [['light','light',1],['cont','cont',1],['dither','dither'],['feed','feed',1],['pause','pause',1],['speed','speed'],['conn','conn']]){
   const el = $(id); el.value = S[key];
   el.addEventListener('input', () => { S[key] = num ? +el.value : el.value; sync(); saveSettings(); });
 }
@@ -285,13 +289,15 @@ async function connectSerial(port, showAll){
   return {
     type:'serial',
     async write(bytes, onp){
+      // send at a steady rate the printer can keep up with; bursts overflow its memory and garble the print
       const w = port.writable.getWriter();
       try{
-        const N = 512;
+        const N = 256, rate = SEND_RATE[S.speed] || SEND_RATE.normal, t0 = performance.now();
         for (let i = 0; i < bytes.length; i += N){
           await w.write(bytes.subarray(i, i+N));
           onp && onp(Math.min(1,(i+N)/bytes.length));
-          await sleep(4);
+          const wait = t0 + (i + N) / rate * 1000 - performance.now();
+          await sleep(wait > 1 ? wait : 1);
         }
       } finally { w.releaseLock(); }
     },
@@ -478,7 +484,7 @@ function dither(canvas, mode = S.dither){
 }
 
 function escpos({W, H, bits}){
-  const wb = W >> 3, BAND = 128;
+  const wb = W >> 3, BAND = 32;   // small chunks: cheap printers have little memory
   const parts = [Uint8Array.of(0x1B,0x40)]; // initialize
   for (let y0 = 0; y0 < H; y0 += BAND){
     const h = Math.min(BAND, H - y0);
@@ -1156,7 +1162,7 @@ async function printCopies(label, makeJob, note = '', n = qty){
     const job = await makeJob();
     if (S.test){ await output(job, label + (n > 1 ? ` (×${n}, printed one at a time)` : '')); smsg('Test print shown.'); return; }
     if (n > 1){ $('fstop').hidden = false; $('fstop').textContent = 'Stop printing'; }
-    const printSecs = job.pix.H / DOTS_PER_MM / 60 + 1;   // portable printers run roughly 60–90mm per second
+    const printSecs = 1.5;   // sending is paced to the print speed, so the printer is nearly done when it returns
     for (let i = 1; i <= n; i++){
       smsg(`Printing ${label} — ${i} of ${n}…`);
       await printer.write(job.bytes);
