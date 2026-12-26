@@ -33,7 +33,14 @@ button:disabled{opacity:.5;cursor:default}
 .tabs button{flex:1;border:0;background:transparent;font-weight:600}
 .tabs button[aria-selected=true]{background:var(--red);color:#fff}
 [hidden]{display:none!important}
+#life{display:flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:6px;margin-bottom:12px}
+#life button{width:88px;min-height:56px;padding:0;font-size:32px;line-height:1;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+#life button:active{background:var(--line)}
+#life div{flex:1;text-align:center;line-height:1.1}
+#life output{display:block;font-size:36px;font-weight:700;font-variant-numeric:tabular-nums}
+#life span{font-size:12px;color:var(--dim)}
 </style>
+<div id="life" role="group" aria-label="Life counter" hidden><button id="lminus" aria-label="Lose 1 life">−</button><div><output id="lnum">40</output><span>Life</span></div><button id="lplus" aria-label="Gain 1 life">+</button></div>
 <div class="tabs" role="tablist"><button role="tab" id="tab-chaos" aria-selected="true">Chaos</button><button role="tab" id="tab-scan" aria-selected="false">Scan</button><button role="tab" id="tab-bonus" aria-selected="false">Bonus</button></div>
 
 <style>
@@ -76,6 +83,15 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 #hist .meta{color:var(--dim);font-size:13px}
 #hist .n{color:var(--gold);font-weight:600;width:26px;text-align:center;flex:none}
 #hist li>div{flex:1;min-width:0}
+#hist>li{flex-wrap:wrap}
+#hist li>.toks{flex:0 0 100%;border-top:1px solid var(--line);padding-top:10px}
+#hist .toks ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+#hist .toks li{background:var(--bg)}
+#hist .toks li button{flex:none;font-size:14px}
+.toks .tmsg{font-size:14px;color:var(--dim);margin-top:8px}
+.toks .tmsg:empty{display:none}
+.toks .tmsg.err{color:#ff8f86}
+.toks .stop{width:100%;margin-top:8px}
 .acts{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
 .acts button{min-height:34px;padding:4px 10px;font-size:13px;border-radius:9px}
 .empty{color:var(--dim);font-size:14px}
@@ -185,6 +201,8 @@ input[type=range]{width:100%;accent-color:var(--gold)}
 <details>
 <summary>Settings</summary>
 <div class="set">
+ <label class="chk"><input type="checkbox" id="lifeon"> Show the life counter</label>
+ <label>Starting life (used by New game)<input type="number" id="lifestart" min="1" max="999" step="1" inputmode="numeric"></label>
  <label>Card size
   <div class="seg" id="size"><button data-v="real">Real card (63×88mm)</button><button data-v="full">Full width (72mm)</button></div>
  </label>
@@ -471,7 +489,7 @@ const store = {
   set(k, v){ try{ localStorage.setItem('chaos.'+k, JSON.stringify(v)); }catch{} }
 };
 
-const S = Object.assign({size:'real', paper:576, light:15, cont:1.1, dither:'fs', feed:18, pause:3, speed:'normal', conn:'serial', test:false}, store.get('settings', {}));
+const S = Object.assign({size:'real', paper:576, light:15, cont:1.1, dither:'fs', feed:18, pause:3, speed:'normal', conn:'serial', test:false, life:true, lifeStart:40}, store.get('settings', {}));
 let history = store.get('history', []);
 let printer = null;   // {type, write(bytes), close()}
 let lastBytes = null;
@@ -507,6 +525,20 @@ for (const [id,key,num] of [['light','light',1],['cont','cont',1],['dither','dit
   const el = $(id); el.value = S[key];
   el.addEventListener('input', () => { S[key] = num ? +el.value : el.value; sync(); saveSettings(); });
 }
+/* ---------- life counter: saved as you go, so closing the app doesn't lose it ---------- */
+let life = store.get('life', S.lifeStart);
+function setLife(n){ life = n; store.set('life', n); $('lnum').textContent = n; }
+$('lminus').addEventListener('click', () => setLife(life - 1));
+$('lplus').addEventListener('click', () => setLife(life + 1));
+setLife(life);
+$('life').hidden = !S.life; $('lifeon').checked = S.life; $('lifestart').value = S.lifeStart;
+$('lifeon').addEventListener('change', () => { S.life = $('lifeon').checked; $('life').hidden = !S.life; saveSettings(); });
+$('lifestart').addEventListener('change', () => {
+  const n = Math.round(+$('lifestart').value);
+  if (n >= 1 && n <= 999){ if (life === S.lifeStart) setLife(n); S.lifeStart = n; saveSettings(); }   // a game in progress keeps its total
+  $('lifestart').value = S.lifeStart;
+});
+
 $('test').checked = S.test;
 $('test').addEventListener('change', () => { S.test = $('test').checked; saveSettings(); setPrinterUI(); });
 sync();
@@ -514,15 +546,17 @@ sync();
 /* ---------- history ---------- */
 function renderHistory(){
   $('empty').style.display = history.length ? 'none' : '';
-  $('hist').innerHTML = history.map((c,i) => `<li><span class="n">${history.length - i}</span>${c.thumb?`<img src="${esc(c.thumb)}" alt="" loading="lazy">`:''}<div><a href="${esc(c.uri)}" target="_blank" rel="noopener"><b>${esc(c.name)}</b></a><div class="meta">${esc(c.type)}${c.cost?' · '+esc(c.cost):''}</div><div class="acts"><button data-act="img" data-i="${i}">Reprint</button><button data-act="text" data-i="${i}">Text only</button><button data-act="rules" data-i="${i}">Rulings</button></div></div></li>`).join('');
+  $('hist').innerHTML = history.map((c,i) => `<li><span class="n">${history.length - i}</span>${c.thumb?`<img src="${esc(c.thumb)}" alt="" loading="lazy">`:''}<div><a href="${esc(c.uri)}" target="_blank" rel="noopener"><b>${esc(c.name)}</b></a><div class="meta">${esc(c.type)}${c.cost?' · '+esc(c.cost):''}</div><div class="acts"><button data-act="img" data-i="${i}">Reprint</button><button data-act="text" data-i="${i}">Text only</button><button data-act="rules" data-i="${i}">Rulings</button><button data-act="tokens" data-i="${i}" aria-expanded="false">Tokens</button></div></div></li>`).join('');
   $('reprint').disabled = !history.length;
 }
 renderHistory();
 
 $('newgame').addEventListener('click', () => {
-  if (!history.length) return;
-  modal(`<p>Start a new game? This clears the list of ${history.length} rolled card${history.length>1?'s':''}.</p><div class="row"><button data-close>Cancel</button><button id="yesnew" style="background:var(--red);border-color:var(--red)">Clear</button></div>`);
-  $('yesnew').onclick = () => { history = []; store.set('history', history); lastBytes = null; renderHistory(); closeModal(); say('New game started.'); };
+  const relife = S.life && life !== S.lifeStart;
+  if (!history.length && !relife) return;
+  const does = [history.length && `clears the list of ${history.length} rolled card${history.length>1?'s':''}`, relife && `sets life back to ${S.lifeStart}`].filter(Boolean).join(' and ');
+  modal(`<p>Start a new game? This ${does}.</p><div class="row"><button data-close>Cancel</button><button id="yesnew" style="background:var(--red);border-color:var(--red)">New game</button></div>`);
+  $('yesnew').onclick = () => { if (S.life) setLife(S.lifeStart); history = []; store.set('history', history); lastBytes = null; renderHistory(); closeModal(); say('New game started.'); };
 });
 
 /* ---------- printer connections ---------- */
@@ -932,7 +966,7 @@ $('reprint').addEventListener('click', async () => {
 });
 
 $('hist').addEventListener('click', async e => {
-  const b = e.target.closest('button[data-act]'); if (!b || busy) return;
+  const b = e.target.closest('button[data-act]'); if (!b || busy || b.dataset.act === 'tokens') return;
   const c = history[+b.dataset.i]; if (!c) return;
   const act = b.dataset.act;
   busy = true;
@@ -1735,37 +1769,82 @@ let qty = 1, stopFlag = false, tokenCards = [];
 $('qminus').addEventListener('click', () => { qty = Math.max(1, qty - 1); $('qty').textContent = qty; });
 $('qplus').addEventListener('click', () => { qty = Math.min(30, qty + 1); $('qty').textContent = qty; });
 
-// tokens and emblems Scryfall links to this card (some printings lack the links, so check other printings too)
-async function loadTokens(card){
-  tokenCards = [];
-  $('tokens').hidden = false;
-  $('tlist').innerHTML = '<li><div class="meta">Looking for tokens…</div></li>';
+// tokens and emblems Scryfall links to this card (some printings lack the links, so check other printings too).
+// still() turns false when the answer is no longer wanted
+async function findTokens(card, still){
   const tokenParts = c => (c.all_parts || []).filter(p => p.component === 'token' && p.id !== c.id);
   let parts = tokenParts(card);
   if (!parts.length && card.oracle_id){
     const prints = await sf('/cards/search?unique=prints&q=' + encodeURIComponent(`oracleid:${card.oracle_id}`));
     for (const p of (prints && prints.data) || []){ parts = tokenParts(p); if (parts.length) break; }
   }
-  if (scanFound !== card) return;                 // scanned something else meanwhile
   const seen = new Set();
   parts = parts.filter(p => { const k = p.name + '|' + (p.type_line || ''); if (seen.has(k)) return false; seen.add(k); return true; });
   const got = [];
-  for (let i = 0; i < parts.length && scanFound === card; i += 6)      // a few at a time, to stay within Scryfall's limit
+  for (let i = 0; i < parts.length && still(); i += 6)      // a few at a time, to stay within Scryfall's limit
     got.push(...(await Promise.all(parts.slice(i, i + 6).map(p => fullCard(p.id).catch(() => null)))).filter(Boolean));
-  if (scanFound !== card) return;
-  tokenCards = got;
-  if (!tokenCards.length){ $('tlist').innerHTML = '<li><div class="meta">This card doesn\'t make any tokens.</div></li>'; return; }
-  $('tlist').innerHTML = tokenCards.map((t, i) => {
-    const s = summarize(t);
-    return `<li>${s.thumb ? `<img src="${esc(s.thumb)}" alt="">` : ''}<div><b>${esc(t.name)}</b><span class="meta">${esc(t.type_line || '')}</span></div><button data-tok="${i}" data-mode="text">Text</button><button data-tok="${i}" class="hot">Print</button></li>`;
-  }).join('');
+  if (parts.length && !got.length && still()) throw new Error('Couldn\'t load the tokens from Scryfall. Check your connection and try again.');
+  return got;
 }
+const noTokens = '<li><div class="meta">This card doesn\'t make any tokens.</div></li>';
+const tokenRows = list => list.map((t, i) => {
+  const s = summarize(t);
+  return `<li>${s.thumb ? `<img src="${esc(s.thumb)}" alt="">` : ''}<div><b>${esc(t.name)}</b><span class="meta">${esc(t.type_line || '')}</span></div><button data-tok="${i}" data-mode="text">Text</button><button data-tok="${i}" class="hot">Print</button></li>`;
+}).join('');
+function printToken(t, text, n, ui){
+  if (text) return printCopies(t.name + ' (text)', () => textJob(t), '', n, ui);
+  const s = summarize(t);
+  return printCopies(t.name, () => build(s.faces), dfcNote(s), n, ui);
+}
+
+async function loadTokens(card){
+  const still = () => scanFound === card;                 // false once something else is scanned
+  tokenCards = [];
+  $('tokens').hidden = false;
+  $('tlist').innerHTML = '<li><div class="meta">Looking for tokens…</div></li>';
+  try{
+    const got = await findTokens(card, still);
+    if (!still()) return;
+    tokenCards = got;
+    $('tlist').innerHTML = got.length ? tokenRows(got) : noTokens;
+  }catch(e){ if (still()) $('tlist').innerHTML = `<li><div class="meta">${esc(e.message || String(e))}</div></li>`; }
+}
+
+/* tokens for a card in the Chaos history: opens under that card, one at a time */
+let histTok = null;
+function closeHistTokens(){
+  if (!histTok) return;
+  histTok.box.remove(); histTok.btn.setAttribute('aria-expanded', 'false'); histTok = null;
+}
+async function openHistTokens(c, btn){
+  if (histTok && histTok.btn === btn){ closeHistTokens(); return; }
+  closeHistTokens();
+  const box = document.createElement('div'); box.className = 'toks';
+  box.innerHTML = '<ul><li><div class="meta">Looking for tokens…</div></li></ul>';
+  btn.closest('li').appendChild(box); btn.setAttribute('aria-expanded', 'true');
+  const me = histTok = { btn, box, n:1, list:[] }, still = () => histTok === me && box.isConnected;
+  try{
+    const got = await findTokens(await fullCard(c.id), still);
+    if (!still()) return;
+    me.list = got;
+    box.innerHTML = got.length ? `<div class="qty"><span>Copies</span><button data-q="-1" aria-label="Fewer copies">−</button><output>1</output><button data-q="1" aria-label="More copies">+</button></div><ul>${tokenRows(got)}</ul><div class="tmsg" role="status"></div><button class="stop" hidden>Stop printing</button>` : `<ul>${noTokens}</ul>`;
+  }catch(e){ if (still()) box.innerHTML = `<div class="tmsg err">${esc(e.message || String(e))}</div>`; }
+}
+$('hist').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.act === 'tokens'){ if (!busy && history[+b.dataset.i]) openHistTokens(history[+b.dataset.i], b); return; }
+  if (!histTok || !histTok.box.contains(b)) return;
+  const { box, list } = histTok, stop = box.querySelector('.stop');
+  if (b === stop){ stopFlag = true; stop.textContent = 'Stopping after this copy…'; return; }
+  if (b.dataset.q){ histTok.n = Math.max(1, Math.min(30, histTok.n + +b.dataset.q)); box.querySelector('output').textContent = histTok.n; return; }
+  const t = list[+b.dataset.tok]; if (!t) return;
+  printToken(t, b.dataset.mode === 'text', histTok.n, { stop, area:'#hist button:not(.stop)', say:(m, err) => { const d = box.querySelector('.tmsg'); d.textContent = m; d.classList.toggle('err', !!err); } });
+});
 
 $('tlist').addEventListener('click', e => {
   const b = e.target.closest('button[data-tok]'); if (!b) return;
   const t = tokenCards[+b.dataset.tok]; if (!t) return;
-  if (b.dataset.mode === 'text') printCopies(t.name + ' (text)', () => textJob(t));
-  else { const s = summarize(t); printCopies(t.name, () => build(s.faces), dfcNote(s)); }
+  printToken(t, b.dataset.mode === 'text', qty);
 });
 $('fprint').addEventListener('click', () => { if (!scanFound) return; const s = summarize(scanFound); printCopies(s.name, () => build(s.faces), dfcNote(s)); });
 $('ftext').addEventListener('click', () => { const c = scanFound; if (c) printCopies(c.name + ' (text)', () => textJob(c)); });
@@ -1773,33 +1852,33 @@ $('frules').addEventListener('click', () => { const c = scanFound; if (c) printC
 $('fstop').addEventListener('click', () => { stopFlag = true; $('fstop').textContent = 'Stopping after this copy…'; });
 
 // print N copies one at a time: each ends with tear space, with a pause so you can tear it off before the next
-async function printCopies(label, makeJob, note = '', n = qty){
+async function printCopies(label, makeJob, note = '', n = qty, ui = { say:smsg, stop:$('fstop'), area:'#found button, #tlist button' }){
   if (busy) return;
   busy = true; stopFlag = false;
-  const all = [...document.querySelectorAll('#found button, #tlist button')];
+  const all = [...document.querySelectorAll(ui.area)];
   all.forEach(b => b.disabled = true);
   try{
-    if (!(await ensurePrinter())){ smsg('Connect your printer first (button at the top), or turn on Test mode in Settings.', true); return; }
-    smsg('Getting ' + label + ' ready…');
+    if (!(await ensurePrinter())){ ui.say('Connect your printer first (button at the top), or turn on Test mode in Settings.', true); return; }
+    ui.say('Getting ' + label + ' ready…');
     const job = await makeJob();
-    if (S.test){ await output(job, label + (n > 1 ? ` (×${n}, printed one at a time)` : '')); smsg('Test print shown.'); return; }
-    if (n > 1){ $('fstop').hidden = false; $('fstop').textContent = 'Stop printing'; }
+    if (S.test){ await output(job, label + (n > 1 ? ` (×${n}, printed one at a time)` : '')); ui.say('Test print shown.'); return; }
+    if (n > 1){ ui.stop.hidden = false; ui.stop.textContent = 'Stop printing'; }
     const printSecs = 1.5;   // sending is paced to the print speed, so the printer is nearly done when it returns
     for (let i = 1; i <= n; i++){
-      smsg(`Printing ${label} — ${i} of ${n}…`);
+      ui.say(`Printing ${label} — ${i} of ${n}…`);
       await printer.write(job.bytes);
       if (i === n || stopFlag) break;
       for (let t = Math.ceil(printSecs + S.pause); t > 0 && !stopFlag; t--){
-        smsg(`Tear off copy ${i} — next in ${t}…`);
+        ui.say(`Tear off copy ${i} — next in ${t}…`);
         await sleep(1000);
       }
       if (stopFlag) break;
     }
-    smsg((stopFlag ? 'Stopped.' : n > 1 ? `Printed ${n} copies of ${label}.` : `Printed ${label}.`) + note);
+    ui.say((stopFlag ? 'Stopped.' : n > 1 ? `Printed ${n} copies of ${label}.` : `Printed ${label}.`) + note);
   }catch(e){
-    smsg(e.message || String(e), !(e instanceof Note));
+    ui.say(e.message || String(e), !(e instanceof Note));
   }finally{
-    busy = false; all.forEach(b => b.disabled = false); $('fstop').hidden = true; progress(null);
+    busy = false; all.forEach(b => b.disabled = false); ui.stop.hidden = true; progress(null);
   }
 }
 const dfcNote = s => s.faces.length > 1 ? ' Double-faced: fold where the two faces meet.' : '';
