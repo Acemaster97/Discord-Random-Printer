@@ -94,6 +94,8 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
 #outline{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #outline polygon{fill:#3ad07a22;stroke:#3ad07a;stroke-width:3;stroke-linejoin:round;vector-effect:non-scaling-stroke}
 #outline polygon[points=""]{display:none}
+#cover{position:absolute;inset:0;width:100%;height:100%;border:0;border-radius:18px;background:#140a1fee;color:var(--ink);font-size:18px;z-index:2;padding:24px}
+#cdata{text-align:center;font-size:13px;color:var(--dim);margin-top:4px}
 #camtip{position:absolute;left:0;right:0;bottom:10px;text-align:center;font-size:14px;text-shadow:0 1px 3px #000}
 #torch,#camsw{position:absolute;top:10px;min-height:40px;padding:6px 12px;font-size:14px;background:#000a}
 #torch{right:10px}#camsw{left:10px}
@@ -127,9 +129,11 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
   <svg id="outline" viewBox="0 0 300 400" preserveAspectRatio="none" aria-hidden="true"><polygon points=""/></svg>
   <button id="torch" hidden>Light</button>
   <button id="camsw" hidden>Switch camera</button>
+  <button id="cover" hidden></button>
   <div id="camtip">Show the whole card · tap to refocus</div>
  </div>
  <div id="smsg" role="status"></div>
+ <div id="cdata" hidden></div>
  <label class="chk" style="margin-top:10px;font-size:14px"><input type="checkbox" id="sdebug"> Show what the scanner sees</label>
  <div id="dbg" hidden></div>
  <div id="found" hidden>
@@ -139,7 +143,7 @@ h2{font:600 20px/1.2 Cinzel,serif;margin:28px 0 10px}
    <div class="meta" id="fmeta"></div>
    <div class="qty"><span>Copies</span><button id="qminus" aria-label="Fewer copies">−</button><output id="qty">1</output><button id="qplus" aria-label="More copies">+</button></div>
    <div class="row"><button id="fprint" class="hot">Print card</button><button id="frescan">Scan another</button></div>
-   <div class="row" style="margin-top:8px"><button id="ftext">Text only</button><button id="frules">Rulings</button></div>
+   <div class="row" style="margin-top:8px"><button id="ftext">Text only</button><button id="frules">Rulings</button><button id="fwrong">Wrong card</button></div>
   </div>
  </div>
  <div id="tokens" hidden>
@@ -213,6 +217,245 @@ input[type=range]{width:100%;accent-color:var(--gold)}
 #modal p{margin:0 0 14px}
 </style>
 <div id="modal" role="dialog" aria-modal="true"><div class="box" id="mbox"></div></div>
+
+<!-- Matches a card by its picture. Same code as scan-worker.js in Pile Pricer. -->
+<script type="text/plain" id="matcher">
+// Runs in the background so the camera stays smooth. Finds the card in a frame, straightens it,
+// turns it into a fingerprint and looks up the closest match. No text reading, no internet needed.
+'use strict';
+
+/* ---------- 1. find the card's edges ---------- */
+// returns up to 4 card-shaped outlines, best first: corners [top-left, top-right, bottom-right, bottom-left] as fractions of the picture
+const CARD_RATIO = 63 / 88;
+function findCards(img){
+  const W = img.width, H = img.height, d = img.data, N = W * H;
+
+  // edge strength per pixel, from whichever colour channel changes most (a teal sleeve on red wood has little brightness difference)
+  const gx = new Float32Array(N), gy = new Float32Array(N), mag = new Float32Array(N);
+  for (let y = 1; y < H-1; y++) for (let i = y*W+1, e = y*W+W-1; i < e; i++){
+    for (let ch = 0; ch < 3; ch++){
+      const p = i*4 + ch, u = p - W*4, l = p + W*4;
+      const dx = d[u+4] + 2*d[p+4] + d[l+4] - d[u-4] - 2*d[p-4] - d[l-4];
+      const dy = d[l-4] + 2*d[l] + d[l+4] - d[u-4] - 2*d[u] - d[u+4];
+      const m = Math.hypot(dx, dy);
+      if (m > mag[i]){ mag[i] = m; gx[i] = dx; gy[i] = dy; }
+    }
+  }
+  const sorted = Float32Array.from(mag).sort();
+  const thr = Math.max(28, sorted[Math.floor(N * 0.80)] * 0.8);
+
+  // straight lines (Hough), separately for the near-vertical sides [0] and near-horizontal sides [1]
+  const STEP = 1.5 * Math.PI/180, SPAN = 20, NA = SPAN*2 + 1, R = Math.ceil(Math.hypot(W, H)), NR = 2*R + 1;
+  const acc = [new Float32Array(NA*NR), new Float32Array(NA*NR)], maps = [new Uint8Array(N), new Uint8Array(N)];
+  const cos = [[],[]], sin = [[],[]];
+  for (let f = 0; f < 2; f++) for (let a = 0; a < NA; a++){ const t = (a - SPAN)*STEP + f*Math.PI/2; cos[f][a] = Math.cos(t); sin[f][a] = Math.sin(t); }
+  for (let y = 1; y < H-1; y++) for (let xx = 1; xx < W-1; xx++){
+    const i = y*W + xx; if (mag[i] < thr) continue;
+    const f = Math.abs(gx[i]) >= Math.abs(gy[i]) ? 0 : 1;
+    let t = Math.atan2(gy[i], gx[i]) - f*Math.PI/2;
+    t = ((t + Math.PI/2) % Math.PI + Math.PI) % Math.PI - Math.PI/2;
+    const mid = Math.round(t / STEP) + SPAN;
+    if (mid < -3 || mid > NA + 2) continue;
+    maps[f][i] = 1;
+    const w = Math.min(2, mag[i] / thr);
+    for (let a = Math.max(0, mid-4); a <= Math.min(NA-1, mid+4); a++) acc[f][a*NR + Math.round(xx*cos[f][a] + y*sin[f][a]) + R] += w;
+  }
+  const lines = [[],[]];
+  for (let f = 0; f < 2; f++){
+    const A = acc[f], floor = (f ? W : H) * 0.16;
+    for (let k = 0; k < 16; k++){
+      let best = floor, at = -1;
+      for (let i = 0; i < A.length; i++) if (A[i] > best){ best = A[i]; at = i; }
+      if (at < 0) break;
+      const a = Math.floor(at / NR), r = at % NR;
+      lines[f].push({ c: cos[f][a], s: sin[f][a], r: r - R, a });
+      for (let aa = Math.max(0, a-4); aa <= Math.min(NA-1, a+4); aa++) for (let rr = Math.max(0, r-3); rr <= Math.min(NR-1, r+3); rr++) A[aa*NR + rr] = 0;
+    }
+  }
+
+  // every pair of verticals with every pair of horizontals: keep the ones shaped like a card with real edges on all four sides
+  const cross = (p, q) => { const D = p.c*q.s - p.s*q.c; return [(p.r*q.s - q.r*p.s)/D, (p.c*q.r - q.c*p.r)/D]; };
+  const dist = (p, q) => Math.hypot(p[0]-q[0], p[1]-q[1]);
+  const support = (p, q, f) => {
+    const n = 44, nx = f ? 0 : 1, ny = f ? 1 : 0; let hit = 0;
+    for (let k = 0; k < n; k++){
+      const t = 0.06 + 0.88*k/(n-1), px = Math.round(p[0] + (q[0]-p[0])*t), py = Math.round(p[1] + (q[1]-p[1])*t);
+      for (let o = -1; o <= 1; o++){
+        const X = px + o*nx, Y = py + o*ny;
+        if (X >= 0 && Y >= 0 && X < W && Y < H && maps[f][Y*W+X]){ hit++; break; }
+      }
+    }
+    return hit / n;
+  };
+  const found = [];
+  const [V, Z] = lines;
+  for (let i = 0; i < V.length; i++) for (let j = 0; j < V.length; j++){
+    if (i === j || Math.abs(V[i].a - V[j].a) > 7) continue;
+    for (let m = 0; m < Z.length; m++) for (let n = 0; n < Z.length; n++){
+      if (m === n || Math.abs(Z[m].a - Z[n].a) > 7) continue;
+      const tl = cross(V[i], Z[m]), tr = cross(V[j], Z[m]);
+      if (tr[0] - tl[0] < W*0.28) continue;
+      const bl = cross(V[i], Z[n]);
+      if (bl[1] - tl[1] < H*0.28) continue;
+      const br = cross(V[j], Z[n]), q = [tl, tr, br, bl];
+      if (q.some(p => p[0] < -4 || p[1] < -4 || p[0] > W+4 || p[1] > H+4)) continue;
+      const top = dist(tl,tr), bot = dist(bl,br), left = dist(tl,bl), right = dist(tr,br);
+      const ratio = (top+bot)/(left+right), off = Math.abs(ratio/CARD_RATIO - 1);
+      if (off > 0.13 || Math.min(top,bot)/Math.max(top,bot) < 0.8 || Math.min(left,right)/Math.max(left,right) < 0.8) continue;
+      const cosA = Math.abs(((tr[0]-tl[0])*(bl[0]-tl[0]) + (tr[1]-tl[1])*(bl[1]-tl[1])) / (top*left));
+      if (cosA > 0.2) continue;
+      const sides = [support(tl,tr,1), support(bl,br,1), support(tl,bl,0), support(tr,br,0)];
+      const low = Math.min(...sides); if (low < 0.45) continue;
+      const area = (top+bot)*(left+right)/4/N;
+      found.push({ q: q.map(p => [p[0]/W, p[1]/H]), score: (sides[0]+sides[1]+sides[2]+sides[3])/4 + 0.4*low + 0.5*area - 1.2*off - 0.5*cosA });
+    }
+  }
+  found.sort((p, q) => q.score - p.score);
+  const out = [];
+  for (const h of found){
+    if (out.some(o => o.q.every((p, k) => Math.hypot(p[0]-h.q[k][0], p[1]-h.q[k][1]) < 0.022))) continue;
+    out.push(h); if (out.length === 4) break;
+  }
+  return out;
+}
+
+/* ---------- 2. fingerprint (same maths as tools/fingerprint.py) ---------- */
+const GW = 16, GH = 22, SUB = 4;
+// average colour of each cell of a 16 x 22 grid laid over the outline
+function sampleGrid(img, quad, grow){
+  const W = img.width, H = img.height, s = img.data;
+  const cx = (quad[0][0]+quad[1][0]+quad[2][0]+quad[3][0])/4, cy = (quad[0][1]+quad[1][1]+quad[2][1]+quad[3][1])/4;
+  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]] = quad.map(p => [(cx + (p[0]-cx)*grow)*W, (cy + (p[1]-cy)*grow)*H]);
+  const dx1 = x1-x2, dx2 = x3-x2, dx3 = x0-x1+x2-x3, dy1 = y1-y2, dy2 = y3-y2, dy3 = y0-y1+y2-y3;
+  const D = dx1*dy2 - dx2*dy1, g = (dx3*dy2 - dx2*dy3)/D, h = (dx1*dy3 - dx3*dy1)/D;
+  const a = x1-x0+g*x1, b = x3-x0+h*x3, d = y1-y0+g*y1, e = y3-y0+h*y3;
+  const out = new Float32Array(GW*GH*3), nx = GW*SUB, ny = GH*SUB, k = 1/(SUB*SUB);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++){
+    const u = (i+0.5)/nx, v = (j+0.5)/ny, z = g*u + h*v + 1;
+    const X = Math.max(0, Math.min(W-1.01, (a*u + b*v + x0)/z - 0.5)), Y = Math.max(0, Math.min(H-1.01, (d*u + e*v + y0)/z - 0.5));
+    const ix = X|0, iy = Y|0, tx = X-ix, ty = Y-iy, n = (iy*W+ix)*4, m = n + W*4;
+    const w0 = (1-tx)*(1-ty)*k, w1 = tx*(1-ty)*k, w2 = (1-tx)*ty*k, w3 = tx*ty*k;
+    const o = ((j/SUB|0)*GW + (i/SUB|0))*3;
+    for (let c = 0; c < 3; c++) out[o+c] += s[n+c]*w0 + s[n+4+c]*w1 + s[m+c]*w2 + s[m+4+c]*w3;
+  }
+  return out;
+}
+const turnGrid = g => { const o = new Float32Array(g.length), n = GW*GH; for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) o[i*3+c] = g[(n-1-i)*3+c]; return o; };
+
+// a bare table or a blurred hand has little detail; a card always has some, in most of its area
+function plain(g){
+  let busy = 0;
+  for (let y = 1; y < GH; y++) for (let x = 1; x < GW; x++){
+    const i = (y*GW + x)*3, l = i - 3, u = i - GW*3;
+    if (Math.abs(g[i]+g[i+1]+g[i+2]-g[l]-g[l+1]-g[l+2]) + Math.abs(g[i]+g[i+1]+g[i+2]-g[u]-g[u+1]-g[u+2]) > 24) busy++;
+  }
+  return busy < 70;
+}
+
+function features(g){
+  const n = GW*GH, cn = n/4, f = new Float32Array(n + 2*cn), Y = new Float32Array(n);
+  let mean = 0;
+  for (let i = 0; i < n; i++){ Y[i] = 0.299*g[i*3] + 0.587*g[i*3+1] + 0.114*g[i*3+2]; mean += Y[i]; }
+  mean /= n;
+  let v = 0; for (let i = 0; i < n; i++) v += (Y[i]-mean)**2;
+  const std = Math.max(12, Math.sqrt(v/n)), clip = x => x < -3 ? -3 : x > 3 ? 3 : x;
+  for (let i = 0; i < n; i++) f[i] = clip((Y[i]-mean)/std);
+  for (let ch = 0; ch < 2; ch++){
+    const c = new Float32Array(cn), src = ch ? 0 : 2; let m = 0;       // blue first, then red
+    for (let i = 0; i < n; i++) c[((i/GW|0)>>1)*(GW>>1) + ((i%GW)>>1)] += (g[i*3+src] - Y[i])/4;
+    for (let i = 0; i < cn; i++) m += c[i];
+    m /= cn;
+    for (let i = 0; i < cn; i++) f[n + ch*cn + i] = clip((c[i]-m)/std);
+  }
+  return f;
+}
+
+/* ---------- 3. look it up ---------- */
+let DB = null;
+const COARSE = 24, KEEP = 160;
+function loadDB(buf){
+  const hl = new DataView(buf).getUint32(0, true), h = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl)));
+  let p = 4 + hl;
+  const mean = new Float32Array(buf, p, h.nin); p += h.nin*4;
+  const proj = new Float32Array(buf, p, h.nin*h.dim); p += h.nin*h.dim*4;
+  const look = new Uint32Array(buf, p, h.n); p += h.n*4;
+  const vec = new Int8Array(buf, p, h.n*h.dim);
+  // the first few numbers do most of the work: keep them together for a quick first pass
+  const co = new Int8Array(h.n*COARSE), cn = new Float32Array(h.n), fn = new Float32Array(h.n);
+  for (let i = 0; i < h.n; i++){
+    let a = 0, s = 0;
+    for (let k = 0; k < h.dim; k++){ const v = vec[i*h.dim+k]; s += v*v; if (k < COARSE){ co[i*COARSE+k] = v; a += v*v; } }
+    cn[i] = 1/Math.sqrt(a || 1); fn[i] = 1/Math.sqrt(s || 1);
+  }
+  DB = { n:h.n, dim:h.dim, nin:h.nin, mean, proj, look, vec, co, cn, fn, score:new Float32Array(h.n) };
+}
+function project(grid){
+  const f = features(grid), { nin, dim, mean, proj } = DB, q = new Float32Array(dim);
+  for (let i = 0; i < nin; i++) f[i] -= mean[i];
+  let s = 0;
+  for (let k = 0; k < dim; k++){ let t = 0; for (let i = 0, o = k*nin; i < nin; i++) t += f[i]*proj[o+i]; q[k] = t; s += t*t; }
+  s = 1/Math.sqrt(s || 1); for (let k = 0; k < dim; k++) q[k] *= s;
+  return q;
+}
+function fine(q, i){ const { dim, vec, fn } = DB; let t = 0; for (let k = 0, o = i*dim; k < dim; k++) t += q[k]*vec[o+k]; return t*fn[i]; }
+// closest cards: [{row, look, s}], best first
+function lookup(q, want = 12){
+  const { n, co, cn, score } = DB;
+  let qn = 0; for (let k = 0; k < COARSE; k++) qn += q[k]*q[k]; qn = 1/Math.sqrt(qn || 1);
+  const c = new Float32Array(COARSE); for (let k = 0; k < COARSE; k++) c[k] = q[k]*qn;
+  const hist = new Uint32Array(201);
+  for (let i = 0, o = 0; i < n; i++, o += COARSE){
+    let t = 0;
+    for (let k = 0; k < COARSE; k += 4) t += c[k]*co[o+k] + c[k+1]*co[o+k+1] + c[k+2]*co[o+k+2] + c[k+3]*co[o+k+3];
+    t *= cn[i]; score[i] = t; hist[((t+1)*100)|0]++;
+  }
+  let cut = 200, sum = 0; while (cut > 0 && (sum += hist[cut]) < KEEP) cut--;
+  const thr = cut/100 - 1, top = [];
+  for (let i = 0; i < n; i++) if (score[i] >= thr) top.push({ row:i, look:DB.look[i], s:fine(q, i) });
+  top.sort((a, b) => b.s - a.s);
+  return top.slice(0, want);
+}
+
+/* ---------- 4. one camera frame ---------- */
+const SURE = 0.82, GROWS = [1, 1.05, 0.95];
+let guide = null;
+// expect = the row already on screen: when it is still there, a direct comparison is enough and takes no time
+function scan(img, expect){
+  const cards = findCards(img), quads = cards.map(c => c.q);
+  let best = null;
+  if (expect != null && expect >= 0) for (const q of quads.slice(0, 2)) for (const grow of GROWS){
+    const g = sampleGrid(img, q, grow);
+    for (const t of [g, turnGrid(g)]){ const s = fine(project(t), expect); if (s > 0.74) return { quad:q, same:true, s }; }
+  }
+  const tryQuad = (q, grows) => {
+    for (const grow of grows){
+      const g = sampleGrid(img, q, grow);
+      if (plain(g)) continue;
+      for (const t of [g, turnGrid(g)]){
+        const hits = lookup(project(t));
+        if (hits.length && (!best || hits[0].s > best.hits[0].s)) best = { quad:q, hits };
+      }
+      if (best && best.hits[0].s > SURE) return true;
+    }
+    return false;
+  };
+  for (const q of quads) if (tryQuad(q, GROWS)) break;
+  if (guide && (!best || best.hits[0].s < 0.7)) { tryQuad(guide, [1, 0.94]); if (best && best.quad === guide) best.guess = true; }
+  return { quad: quads[0] || null, best };
+}
+
+if (typeof self !== 'undefined' && typeof importScripts === 'function') self.onmessage = e => {
+  const m = e.data;
+  try{
+    if (m.type === 'load'){ loadDB(m.buf); self.postMessage({ type:'ready', n:DB.n }); }
+    if (m.type === 'guide') guide = m.quad;
+    if (m.type === 'frame'){
+      const t = performance.now(), r = scan({ width:m.w, height:m.h, data:new Uint8ClampedArray(m.buf) }, m.expect);
+      self.postMessage({ type:'result', id:m.id, r, ms:performance.now() - t });
+    }
+  }catch(err){ self.postMessage({ type:'error', id:m.id, message:String(err && err.message || err) }); }
+};
+</script>
 
 <script>
 {
@@ -720,13 +963,16 @@ function showTab(name){
     $('sec-' + t).hidden = t !== name;
   }
   $('tagline').textContent = TAGLINES[name];
-  name === 'scan' ? startScan() : stopScan();
+  name === 'scan' ? resumeScan() : stopScan();
   if (name === 'bonus' && !picsLoaded) loadPictures();
 }
 $('tab-chaos').addEventListener('click', () => showTab('chaos'));
 $('tab-scan').addEventListener('click', () => showTab('scan'));
 $('tab-bonus').addEventListener('click', () => showTab('bonus'));
-document.addEventListener('visibilitychange', () => { if (document.hidden) stopScan(); else if (!$('sec-scan').hidden && !scanFound) startScan(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopScan();
+  else if (!$('sec-scan').hidden) resumeScan();
+});
 
 /* ---------- scanner: text helpers ---------- */
 const norm = s => String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z ]/g,'').replace(/\s+/g,' ').trim();
@@ -820,47 +1066,118 @@ function loadTesseract(){
   return workerLoading;
 }
 
+/* The camera stays open between scans (only paused), because closing and reopening it is slow and Android
+   sometimes refuses to hand it back straight away. Anything that does stop it leaves a button to tap, never a dead black box. */
+let torchOn = false, camGen = 0, starting = null, idleT = 0, scanStart = 0, rescues = 0;
+const cover = t => { $('cover').hidden = !t; $('cover').textContent = t || ''; };
+const camLive = () => { const t = stream && stream.getVideoTracks()[0]; return !!t && t.readyState === 'live'; };
+const halt = s => s && s.getTracks().forEach(t => t.stop());
+
+// coming back to the Scan tab or the app
+function resumeScan(){
+  if (scanFound) { if (!camLive()) cover('Tap to scan the next card'); }
+  else startScan();
+}
+
 async function startScan(){
-  if (stream || scanFound) return;
+  if (scanFound || scanTimer || $('sec-scan').hidden || document.hidden) return;
+  if (starting){ await starting; return startScan(); }
+  starting = doStart().finally(() => { starting = null; });
+  return starting;
+}
+
+async function doStart(){
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ smsg('This browser can\'t use the camera here. Open the app from its https:// address in Chrome.', true); return; }
+  const gen = camGen;
+  clearTimeout(idleT); cover('');
+  loadMatcher();
   try{
-    smsg('Starting camera…');
-    await openCamera(store.get('camId', null));
-    // phones with several back lenses often hand over the ultra-wide, which can't focus up close: prefer the main lens
-    if (!store.get('camId', null)){
-      const cams = await backCameras();
-      const main = cams.find(c => /camera2 0\b/.test(c.label)) || cams[0];
-      const cur = stream.getVideoTracks()[0].getSettings().deviceId;
-      if (main && main.deviceId && main.deviceId !== cur){ stream.getTracks().forEach(t => t.stop()); await openCamera(main.deviceId); }
+    if (!camLive()){
+      closeCamera();
+      smsg('Starting camera…');
+      const s = await openCamera(gen);
+      if (gen !== camGen){ halt(s); return; }          // left the tab while the camera was opening
+      stream = s;
+      $('video').srcObject = s;
+      const track = s.getVideoTracks()[0], caps = track.getCapabilities ? track.getCapabilities() : {};
+      track.addEventListener('ended', () => { if (stream === s) rescue(); });
+      $('torch').hidden = !caps.torch;
+      if (caps.focusMode && caps.focusMode.includes('continuous')) track.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{});
+      backCameras().then(c => { $('camsw').hidden = c.length < 2; });
     }
-    $('camsw').hidden = (await backCameras()).length < 2;
-    const track = stream.getVideoTracks()[0];
-    const caps = track.getCapabilities ? track.getCapabilities() : {};
-    $('torch').hidden = !caps.torch;
-    if (caps.focusMode && caps.focusMode.includes('continuous')) track.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{});
-    smsg('Loading the text reader (first time takes a few seconds)…');
-    await loadTesseract();
-    if (!stream) return;
+    await $('video').play().catch(e => { if (e.name !== 'AbortError') throw e; });
+    if (gen !== camGen) return;
+    lastHit = null; tries = 0; pend = null; seenSince = 0; scanStart = performance.now();
     smsg('Looking for a card…');
-    lastHit = null; tries = 0;
-    scanLoop(); outlineLoop();
+    const id = scanTimer = ++loopId;
+    scanLoop(id); outlineLoop(id); watchCamera(id);
+    loadTesseract().catch(e => { if (!matcher && scanTimer === id) smsg(e.message || String(e), true); });
   }catch(e){
+    if (gen !== camGen) return;
     stopScan();
-    smsg(e.name === 'NotAllowedError' ? 'Camera permission was blocked. Allow the camera for this site in Chrome\'s settings, then reopen this tab.'
-       : e.name === 'NotFoundError' ? 'No camera found on this device.' : (e.message || String(e)), true);
+    smsg(e.name === 'NotAllowedError' ? 'Camera permission was blocked. Allow the camera for this site in Chrome\'s settings, then tap the picture.'
+       : e.name === 'NotFoundError' ? 'No camera found on this device.'
+       : e.name === 'NotReadableError' || e.name === 'AbortError' || e.name === 'TimeoutError' ? 'Android didn\'t release the camera. Close any other app using it, then tap the picture.' : (e.message || String(e)), true);
+    cover('Tap to start the camera');
   }
 }
 
-async function openCamera(deviceId){
+// one request for the camera; gives up after 30 seconds (it may be waiting for you to allow it), and shuts the camera again if it turns up late
+function askCamera(deviceId){
   const video = { width:{ideal:1920}, height:{ideal:1080} };
   if (deviceId) video.deviceId = { exact: deviceId }; else video.facingMode = { ideal:'environment' };
-  try{ stream = await navigator.mediaDevices.getUserMedia({ video, audio:false }); }
-  catch(e){
-    if (!deviceId) throw e;
-    store.set('camId', null);                // saved camera gone: fall back to any back camera
-    return openCamera(null);
+  return new Promise((res, rej) => {
+    let late = false;
+    const t = setTimeout(() => { late = true; rej(new DOMException('The camera didn\'t answer.', 'TimeoutError')); }, 30000);
+    navigator.mediaDevices.getUserMedia({ video, audio:false }).then(s => { clearTimeout(t); late ? halt(s) : res(s); }, e => { clearTimeout(t); rej(e); });
+  });
+}
+async function askPatiently(deviceId, gen){
+  const waits = [300, 700, 1200, 2000];
+  for (let n = 0; ; n++){
+    try{ return await askCamera(deviceId); }
+    catch(e){
+      if (gen !== camGen || e.name === 'NotAllowedError' || e.name === 'SecurityError' || e.name === 'TimeoutError') throw e;
+      if (deviceId && (e.name === 'OverconstrainedError' || e.name === 'NotFoundError')){ store.set('camId', null); store.set('mainCam', null); deviceId = null; continue; }   // that lens is gone
+      if (n >= waits.length || e.name === 'NotFoundError') throw e;
+      if (n === 2) deviceId = null;                    // still refused: any back camera will do
+      smsg('Waiting for the camera…');
+      await sleep(waits[n]);
+      if (gen !== camGen) throw e;
+    }
   }
-  const v = $('video'); v.srcObject = stream; await v.play();
+}
+async function openCamera(gen){
+  const known = store.get('camId', null) || store.get('mainCam', null);
+  const s = await askPatiently(known, gen);
+  if (known || gen !== camGen) return s;
+  // first time only: phones with several back lenses often hand over the ultra-wide, which can't focus up close.
+  // Remember the main lens so later starts open it directly.
+  const cams = await backCameras(), main = cams.find(c => /camera2 0\b/.test(c.label)) || cams[0];
+  if (!main || !main.deviceId) return s;
+  store.set('mainCam', main.deviceId);
+  if (main.deviceId === s.getVideoTracks()[0].getSettings().deviceId) return s;
+  halt(s);
+  return askPatiently(main.deviceId, gen);
+}
+
+// the picture froze or the phone took the camera away: start it again
+function rescue(){
+  if (scanFound || !scanTimer){ closeCamera(); if (scanFound) cover('Tap to scan the next card'); return; }
+  stopScan();
+  if (++rescues > 3){ rescues = 0; smsg('The camera keeps stopping. Close any other app using it.', true); cover('Tap to start the camera'); return; }
+  smsg('Restarting the camera…');
+  startScan();
+}
+async function watchCamera(id){
+  let at = -1, stuck = 0, fine = 0;
+  while (scanTimer === id){
+    await sleep(1000);
+    if (scanTimer !== id || document.hidden) return;
+    const now = $('video').currentTime;
+    if (camLive() && now !== at){ at = now; stuck = 0; if (++fine > 5) rescues = 0; }
+    else if (!camLive() || ++stuck >= 3){ rescue(); return; }
+  }
 }
 
 async function backCameras(){
@@ -871,27 +1188,38 @@ async function backCameras(){
   }catch{ return []; }
 }
 
-async function scanLoop(){
-  if (scanTimer) return;
-  scanTimer = true;
-  while (scanTimer && stream && !scanFound){ await scanTick(); await sleep(30); }
-  scanTimer = null;
+let loopId = 0;
+async function scanLoop(id){
+  while (scanTimer === id){
+    if (needReading()) await scanTick(id);
+    await sleep(needReading() ? 30 : 100);
+  }
 }
 
+function closeCamera(){
+  halt(stream); stream = null;
+  $('video').srcObject = null; $('torch').hidden = true; torchOn = false; $('torch').textContent = 'Light';
+}
 function stopScan(){
-  scanTimer = null;
-  if (stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
-  $('video').srcObject = null; $('torch').hidden = true; torchOn = false;
+  camGen++; scanTimer = null; clearTimeout(idleT);
+  closeCamera(); showOutline(null);
+}
+// a card was found: freeze the picture but keep the camera, so the next scan starts at once. Let go of it after a minute.
+function holdCamera(){
+  scanTimer = null; $('video').pause();
+  clearTimeout(idleT);
+  idleT = setTimeout(() => { if (scanFound){ stopScan(); cover('Tap to scan the next card'); } }, 60000);
 }
 
+$('cover').addEventListener('click', () => { if (scanFound){ wrong.clear(); nextScan(); } else { rescues = 0; startScan(); } });
 $('camsw').addEventListener('click', async () => {
-  const cams = await backCameras(); if (cams.length < 2 || !stream) return;
+  const cams = await backCameras(); if (cams.length < 2 || !camLive()) return;
   const cur = stream.getVideoTracks()[0].getSettings().deviceId;
   const next = cams[(cams.findIndex(c => c.deviceId === cur) + 1) % cams.length];
   store.set('camId', next.deviceId);
-  stopScan(); lastHit = null; footSeen = null;
-  await startScan();
-  smsg('Switched to camera ' + (cams.indexOf(next) + 1) + ' of ' + cams.length + '. Use the one where the card text looks sharpest.');
+  stopScan();
+  if (scanFound) nextScan(); else await startScan();
+  if (scanTimer) smsg('Switched to camera ' + (cams.indexOf(next) + 1) + ' of ' + cams.length + '. Use the one where the card text looks sharpest.');
 });
 
 // tap the picture to refocus
@@ -904,7 +1232,6 @@ $('video').addEventListener('click', async () => {
   }catch{}
 });
 
-let torchOn = false;
 $('torch').addEventListener('click', async () => {
   const t = stream && stream.getVideoTracks()[0]; if (!t) return;
   torchOn = !torchOn;
@@ -1057,16 +1384,121 @@ function showOutline(q){
   $('outline').firstElementChild.setAttribute('points', q ? q.map(p => (p[0]*300).toFixed(1) + ',' + (p[1]*400).toFixed(1)).join(' ') : '');
   $('guide').classList.toggle('seen', !!q);
 }
-async function outlineLoop(){
+async function outlineLoop(id){
   let missed = 0;
-  while (scanTimer && stream && !scanFound){
+  while (scanTimer === id){
     if ($('video').videoWidth){
-      const best = findCards(snapshot(480))[0];
-      if (best){ missed = 0; showOutline(best.q); } else if (++missed > 3) showOutline(null);
+      let quad = null;
+      if (matcher){
+        const r = await matchFrame();
+        if (scanTimer !== id) break;
+        if (r){ quad = r.quad; if (judge(r, id)) return; }
+      } else { const best = findCards(snapshot(480))[0]; quad = best && best.q; }
+      if (quad){ missed = 0; seenSince = seenSince || performance.now(); showOutline(quad); }
+      else if (++missed > 3){ seenSince = 0; showOutline(null); }
     }
-    await sleep(140);
+    await sleep(matcher ? 20 : 140);
   }
-  showOutline(null);
+  if (!scanFound) showOutline(null);
+}
+
+/* ---------- scanner: match by picture ----------
+   Uses the card data that Pile Pricer's GitHub build makes (every paper card, new ones added weekly). Both apps share one
+   web address, so they also share the copy saved on the phone. If it can't be loaded, names are read as before. */
+const CARD_DATA = new URL('../Pile-Pricer/data/', location.href).href;
+let C = null, lookStart = null, matcher = null, matcherLoading = null, matchT = 0, pend = null, seenSince = 0;
+const cdata = t => { $('cdata').hidden = !t; $('cdata').textContent = t || ''; };
+
+async function dataFile(cache, name, tag, onBytes){
+  const url = `${CARD_DATA}${name}?v=${tag}`, had = cache && await cache.match(url);
+  if (had) return had.arrayBuffer();
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('card data ' + r.status);
+  const rd = r.body.getReader(), bits = []; let n = 0;
+  for (;;){ const { done, value } = await rd.read(); if (done) break; bits.push(value); n += value.length; onBytes(value.length); }
+  const out = new Uint8Array(n); let o = 0; for (const b of bits){ out.set(b, o); o += b.length; }
+  if (cache){
+    try{
+      for (const k of await cache.keys()) if (k.url.includes(`/data/${name}?`)) await cache.delete(k);
+      await cache.put(url, new Response(out));
+    }catch{}
+  }
+  return out.buffer;
+}
+function loadMatcher(){
+  if (matcher || matcherLoading) return;
+  matcherLoading = (async () => {
+    let ver = null;
+    try{ const r = await fetch(CARD_DATA + 'version.json', { cache:'no-store' }); if (r.ok){ ver = await r.json(); store.set('cardVer', ver); } }catch{}
+    ver = ver || store.get('cardVer', null);
+    if (!ver) throw new Error('no card data');
+    const cache = 'caches' in window ? await caches.open('pp-data').catch(() => null) : null;
+    let got = 0; const total = ver.bytes - ver.count*8;      // the price list isn't needed here
+    const tick = n => { got += n; cdata(`Downloading card pictures for faster scans, one time only: ${Math.min(99, Math.round(got/total*100))}%. You can scan already.`); };
+    const [cj, fb] = await Promise.all([dataFile(cache, 'cards.json', ver.cards, tick), dataFile(cache, 'fingerprints.bin', ver.fingerprints, tick)]);
+    C = JSON.parse(new TextDecoder().decode(cj)); lookStart = [];
+    for (let i = 0; i < C.look.length; i++) if (!i || C.look[i] !== C.look[i-1]) lookStart[C.look[i]] = i;   // likeliest printing of each look comes first
+    const w = new Worker(URL.createObjectURL(new Blob([$('matcher').textContent], { type:'text/javascript' })));
+    await new Promise((res, rej) => {
+      w.onmessage = e => e.data.type === 'ready' ? res() : e.data.type === 'error' && rej(new Error(e.data.message));
+      w.onerror = () => rej(new Error('matcher'));
+      w.postMessage({ type:'load', buf:fb }, [fb]);
+    });
+    matcher = w;
+  })().catch(() => { matcherLoading = null; }).finally(() => cdata(''));
+}
+function matchFrame(){
+  const c = snapshot(240), im = c.getContext('2d').getImageData(0, 0, c.width, c.height), id = ++matchT;
+  matcher.postMessage({ type:'guide', quad:guideQuad() });
+  return new Promise(res => {
+    const t = setTimeout(() => res(null), 4000);
+    matcher.onmessage = e => { if (e.data.id !== id) return; clearTimeout(t); res(e.data.type === 'result' ? e.data.r : null); };
+    matcher.postMessage({ type:'frame', id, w:c.width, h:c.height, buf:im.data.buffer, expect:-1 }, [im.data.buffer]);
+  });
+}
+
+// heldName: the card just scanned. It is ignored until it leaves the picture, so "Scan another" doesn't grab it again.
+let heldName = null, heldGone = 0;
+const wrong = new Set();                    // names you marked as wrong for the card in front of the camera
+function judge(r, id){
+  const b = r.best;
+  if (heldName && !r.quad && ++heldGone >= 3) heldName = null;
+  if (!b) { pend = null; return false; }
+  const nameOf = h => C.names[C.name[lookStart[h.look]]];
+  const hits = b.hits.filter(h => !wrong.has(nameOf(h)));
+  if (!hits.length) return false;
+  const top = hits[0], name = nameOf(top), rival = hits.find(h => nameOf(h) !== name), gap = top.s - (rival ? rival.s : 0);
+  const okay = top.s >= (b.guess ? 0.74 : 0.68) && gap >= 0.08, strong = top.s >= 0.82 && gap >= 0.14 && !b.guess;
+  if (!okay){ pend = null; return false; }
+  if (name === heldName){ heldGone = 0; smsg('Same card as before. Put the next one in view, or lift this one to scan it again.'); return false; }
+  if (!strong && pend !== name){ pend = name; return false; }        // shaky match: a second frame has to agree
+  foundById(C.id[lookStart[top.look]], name, id);
+  return true;
+}
+// reading the name is the backup: used until the pictures are downloaded, and for cards the picture match can't settle
+function needReading(){
+  if (!worker) return false;
+  if (!matcher) return true;
+  const now = performance.now();
+  return !!seenSince && now - seenSince > 700 || now - scanStart > 8000;
+}
+// show the card at once from the saved data, then get the rest (rules text, tokens, big picture)
+async function foundById(cid, name, id){
+  if (scanTimer !== id || scanFound) return;
+  const quick = { id:cid, name, quick:true };
+  scanFound = quick;
+  if (navigator.vibrate) navigator.vibrate(60);
+  holdCamera();
+  $('fimg').src = `https://cards.scryfall.io/small/front/${cid[0]}/${cid[1]}/${cid}.jpg`;
+  $('fname').textContent = name; $('fmeta').textContent = 'Getting the card…';
+  $('found').hidden = false; $('tokens').hidden = true; smsg('');
+  ['fprint','ftext','frules'].forEach(i => { $(i).disabled = true; });
+  try{
+    const card = await fullCard(cid);
+    if (scanFound === quick) showFound(card);
+  }catch(e){
+    if (scanFound === quick){ $('fmeta').textContent = ''; smsg('Couldn\'t reach Scryfall for this card. Check your connection, then tap Scan another.', true); }
+  }
 }
 
 // where the current attempt reads from: a frozen picture plus the outline being tried (null = the fixed frame on screen)
@@ -1118,9 +1550,19 @@ function grab(fx, fy, fw, fh, outW, invert){
 }
 
 async function ocr(canvas, mode, whitelist){
-  await worker.setParameters({ tessedit_pageseg_mode: mode, tessedit_char_whitelist: whitelist });
-  const { data } = await worker.recognize(canvas);
-  return data;
+  const w = worker; let t;
+  const work = (async () => {
+    await w.setParameters({ tessedit_pageseg_mode: mode, tessedit_char_whitelist: whitelist });
+    return (await w.recognize(canvas)).data;
+  })();
+  const jam = new Promise((_, rej) => { t = setTimeout(() => rej(new Error('jammed')), 10000); });
+  try{ return await Promise.race([work, jam]); }
+  catch(e){
+    if (e.message !== 'jammed') throw e;
+    work.catch(() => {}); Promise.resolve(w.terminate()).catch(() => {});
+    worker = null; workerLoading = null; loadTesseract().catch(() => {});      // the phone froze it: start a fresh one
+    return { text:'' };
+  }finally{ clearTimeout(t); }
 }
 
 // strips to read the name from: [x, y, width, height, card width in pixels, reading mode]
@@ -1225,15 +1667,15 @@ function debugShow(img, text){
   box.append(img, p);
 }
 
-async function lockIn(card){
-  scanFound = card; scanTimer = null;
+function lockIn(card, id){
+  if (scanTimer !== id || scanFound) return;           // the picture match got there first, or you left the tab
   if (navigator.vibrate) navigator.vibrate(60);
-  stopScan();
+  holdCamera();
   showFound(card);
 }
 
-async function scanTick(){
-  if (scanBusy || !stream || scanFound || !worker || !$('video').videoWidth) return;
+async function scanTick(id){
+  if (scanBusy || scanTimer !== id || !stream || scanFound || !worker || !$('video').videoWidth) return;
   scanBusy = true;
   try{
     view = pickView();
@@ -1251,22 +1693,26 @@ async function scanTick(){
       const hit = await sf('/cards/named?fuzzy=' + encodeURIComponent(c));
       if (hit && nameMatch(c, frontName(hit))){ card = hit; name = c; score = similarity(c, frontName(hit)); break; }
     }
+    if (scanTimer !== id) return;
+    if (card && (card.name === heldName || wrong.has(card.name))) return;
     if (card){
       $('guide').classList.add('lock');
       // a clean read locks in at once; a shaky one needs to agree with the previous read
-      if (score >= 0.75 || (lastHit && lastHit.oracle === card.oracle_id)){ await lockIn(card); return; }
+      if (score >= 0.75 || (lastHit && lastHit.oracle === card.oracle_id)){ lockIn(card, id); return; }
       lastHit = { oracle: card.oracle_id }; smsg('Hold still… ' + card.name); return;
     }
     // only part of the name read (glare, blur): use the type line and rules text to work it out
     const byParts = await cardFromParts(cands);
+    if (scanTimer !== id) return;
+    if (byParts && (byParts.name === heldName || wrong.has(byParts.name))) return;
     if (byParts){
       $('guide').classList.add('lock');
-      if (lastHit && lastHit.oracle === byParts.oracle_id){ await lockIn(byParts); return; }
+      if (lastHit && lastHit.oracle === byParts.oracle_id){ lockIn(byParts, id); return; }
       lastHit = { oracle: byParts.oracle_id }; smsg('Hold still… ' + byParts.name); return;
     }
     smsg('Reading… “' + name + '”');
   }catch(e){
-    smsg(e.message || String(e), true);
+    if (scanTimer === id) smsg(e.message || String(e), true);
   }finally{
     scanBusy = false;
   }
@@ -1274,11 +1720,12 @@ async function scanTick(){
 
 function showFound(card){
   scanFound = card;
+  cardCache.set(card.id, card);
   const s = summarize(card);
   $('fimg').src = s.thumb;
   $('fname').textContent = card.name;
   $('fmeta').textContent = card.type_line || '';
-  $('found').hidden = false;
+  $('found').hidden = false; ['fprint','ftext','frules'].forEach(i => { $(i).disabled = false; });
   qty = 1; $('qty').textContent = qty;
   smsg('');
   loadTokens(card);
@@ -1302,12 +1749,11 @@ async function loadTokens(card){
   if (scanFound !== card) return;                 // scanned something else meanwhile
   const seen = new Set();
   parts = parts.filter(p => { const k = p.name + '|' + (p.type_line || ''); if (seen.has(k)) return false; seen.add(k); return true; });
-  for (const p of parts){
-    const t = await sf(p.uri.replace('https://api.scryfall.com', ''));
-    if (t) tokenCards.push(t);
-    await sleep(60);
-  }
+  const got = [];
+  for (let i = 0; i < parts.length && scanFound === card; i += 6)      // a few at a time, to stay within Scryfall's limit
+    got.push(...(await Promise.all(parts.slice(i, i + 6).map(p => fullCard(p.id).catch(() => null)))).filter(Boolean));
   if (scanFound !== card) return;
+  tokenCards = got;
   if (!tokenCards.length){ $('tlist').innerHTML = '<li><div class="meta">This card doesn\'t make any tokens.</div></li>'; return; }
   $('tlist').innerHTML = tokenCards.map((t, i) => {
     const s = summarize(t);
@@ -1358,11 +1804,14 @@ async function printCopies(label, makeJob, note = '', n = qty){
 }
 const dfcNote = s => s.faces.length > 1 ? ' Double-faced: fold where the two faces meet.' : '';
 
-$('frescan').addEventListener('click', () => {
+function nextScan(){
   if (busy) return;
+  heldName = scanFound && !wrong.has(scanFound.name) ? scanFound.name : null; heldGone = 0;
   scanFound = null; lastHit = null; tokenCards = []; $('found').hidden = true; $('tokens').hidden = true; $('guide').classList.remove('lock');
   startScan();
-});
+}
+$('frescan').addEventListener('click', () => { wrong.clear(); nextScan(); });
+$('fwrong').addEventListener('click', () => { if (busy || !scanFound) return; wrong.add(scanFound.name); nextScan(); });
 
 /* ---------- bonus: pictures ---------- */
 const PIC_EXT = /\.(png|jpe?g|gif|webp|bmp)$/i;
@@ -1442,7 +1891,7 @@ tryReconnect();
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 
 // exposed for testing
-window.__chaos = { cardReceipt, rulingsReceipt, textJob, compose, dither, escpos, S, cleanName, similarity, parseCollector, grab, findCards, flatten, ocr: (c,m,w) => ocr(c,m,w), showFound, setPrinter: p => { printer = p; setPrinterUI(); } };
+window.__chaos = { release: () => { heldName = null; }, cardReceipt, rulingsReceipt, textJob, compose, dither, escpos, S, cleanName, similarity, parseCollector, grab, findCards, flatten, ocr: (c,m,w) => ocr(c,m,w), showFound, setPrinter: p => { printer = p; setPrinterUI(); } };
 }
 </script>
 </body>
